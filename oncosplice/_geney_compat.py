@@ -19,6 +19,10 @@ primary isoform doesn't contain the variant position.
 """
 from __future__ import annotations
 
+import warnings
+
+import numpy as np
+
 
 def _missing(name: str):
     """Return a placeholder that raises if accessed at runtime."""
@@ -79,54 +83,68 @@ except ImportError:
 # ABL1/ABL2 (variant outside primary isoform's bounds but inside others).
 # We override with a correct, self-contained implementation.
 
-def select_transcript(gene, position: int, preferred_transcript_id=None):
-    """Return a transcript of ``gene`` whose genomic bounds contain ``position``.
+def select_transcript(gene, position, preferred_transcript_id=None):
+    """Return the transcript of ``gene`` that best spans ``position(s)``.
 
-    Order tried: (1) ``preferred_transcript_id`` if given, (2) ``primary_transcript``,
-    (3) every other transcript. Pre-mRNA windows are used for splicing prediction
-    so intronic positions are valid — we only need a transcript that *spans* the
-    variant, not one whose exons contain it.
+    ``position`` is one genomic coordinate or an iterable of them. Candidates
+    are tried in order — (1) ``preferred_transcript_id``, (2) the gene's
+    ``primary_transcript`` (MANE Select / canonical in seqmat), (3) every other
+    transcript — and the first one spanning the *most* positions wins. Pre-mRNA
+    windows are used for splicing prediction, so intronic positions are valid:
+    we only need a transcript whose bounds contain the variants.
+
+    A requested ``preferred_transcript_id`` that is unknown, or that spans fewer
+    positions than another candidate, triggers a warning instead of being
+    replaced silently (as in ≤ 3.2.x).
     """
-    def _bounds(t):
+    positions = [int(position)] if isinstance(position, (int, np.integer)) else [int(p) for p in position]
+
+    def _n_spanned(t) -> int:
         s = getattr(t, "transcript_start", None)
         e = getattr(t, "transcript_end", None)
         if s is None or e is None:
-            return None
-        return (min(s, e), max(s, e))
+            return 0
+        lo, hi = min(s, e), max(s, e)
+        return sum(lo <= p <= hi for p in positions)
 
-    def _contains(t, pos):
-        b = _bounds(t)
-        return b is not None and b[0] <= pos <= b[1]
-
+    candidates = []
+    preferred = None
     if preferred_transcript_id:
         try:
-            t = gene.transcript(preferred_transcript_id)
-            if _contains(t, position):
-                return t
-        except Exception:
-            pass
+            preferred = gene.transcript(preferred_transcript_id)
+            candidates.append(preferred)
+        except Exception as exc:  # noqa: BLE001 — unknown id
+            warnings.warn(
+                f"transcript {preferred_transcript_id!r} not found in "
+                f"{getattr(gene, 'gene_name', 'gene')}: {exc}; falling back to the "
+                f"primary transcript.", RuntimeWarning, stacklevel=3,
+            )
+    prim_id = getattr(gene, "primary_transcript", None)
+    tids = ([prim_id] if prim_id else []) + [
+        t for t in list(getattr(gene, "transcripts", {}) or {}) if t != prim_id
+    ]
+    for tid in tids:
+        try:
+            candidates.append(gene.transcript(tid))
+        except Exception:  # noqa: BLE001 — skip transcripts seqmat cannot build
+            continue
 
-    try:
-        prim_id = getattr(gene, "primary_transcript", None)
-        if prim_id:
-            t = gene.transcript(prim_id)
-            if _contains(t, position):
-                return t
-    except Exception:
-        pass
-
-    try:
-        for tid in list(getattr(gene, "transcripts", {})):
-            try:
-                t = gene.transcript(tid)
-            except Exception:
-                continue
-            if _contains(t, position):
-                return t
-    except Exception:
-        pass
-
-    return None
+    best, best_n = None, 0
+    for t in candidates:
+        n = _n_spanned(t)
+        if n > best_n:
+            best, best_n = t, n
+        if best_n == len(positions):
+            break
+    if best is None:
+        return None
+    if preferred is not None and best is not preferred:
+        warnings.warn(
+            f"transcript {preferred_transcript_id!r} does not span the variants; "
+            f"using {getattr(best, 'transcript_id', '?')!r} instead.",
+            RuntimeWarning, stacklevel=3,
+        )
+    return best
 
 
 __all__ = [

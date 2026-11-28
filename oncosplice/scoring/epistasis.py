@@ -91,11 +91,26 @@ Thresholds
   purpose: deletion / cryptic synergies are flagged with residuals as small
   as 0.10. The strict WT-vs-annotation prerequisite is what keeps noise out.
 * ``NEAR_WT          = 0.20`` — ``|event − ref|`` tolerance for rescue.
+* ``rescue_drop`` (kwarg, default = ``HIGH_BAND``) — how far a single must drop
+  an annotated site for "rescue" (``min(mut) ≤ ref − rescue_drop``). It used to
+  be hard-wired to ``HIGH_BAND``, coupling "site present" to "loss magnitude".
+
+Logit-scale residuals
+---------------------
+Every residual frame also carries ``expected_logit`` (the additive null on the
+log-odds scale, mapped back to a probability) and ``residual_logit = event −
+expected_logit``; summaries report ``max_abs_residual_logit``. The
+probability-scale ``expected`` can leave [0, 1] near saturation (ref = 0,
+mut1 = mut2 = 0.9 → expected = 1.8), which inflates ``residual`` for reasons
+that have nothing to do with biology; the logit null cannot. The four class
+rules are unchanged in 3.3 and still use the probability-scale quantities.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import asdict, dataclass
 
+import numpy as np
 import pandas as pd
 
 from .splicing import site_table_wide
@@ -105,6 +120,7 @@ HIGH_BAND               = 0.50   # "site present"  (incl. alt-spliced)
 LOW_BAND                = 0.05   # "no site"
 RESIDUAL_THRESHOLD      = 0.10   # required residual magnitude (Δ vs expected)
 NEAR_WT                 = 0.20   # |event − ref| tolerance for rescue
+_EPS                    = 1e-4   # probability clip for the logit-scale null
 
 # legacy threshold name — kept as a kwargs alias for API stability only
 DEFAULT_RESIDUAL_THRESHOLD       = RESIDUAL_THRESHOLD
@@ -213,59 +229,27 @@ def _general_epistasis_residuals(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Single-site classification (scalar). Used by the iterative pair path.
+# Single-site classification (scalar reference implementation). The vectorized
+# frame-level path below must agree with it; tests check that.
 # ─────────────────────────────────────────────────────────────────────────────
-def _classify_site(
-    ref: float, mut1: float, mut2: float, event: float, residual: float,
-    *,
-    annotated: bool | None = None,
-    residual_threshold: float = RESIDUAL_THRESHOLD,
-    high_band:          float = HIGH_BAND,
-    low_band:           float = LOW_BAND,
-    near_wt:            float = NEAR_WT,
-    # legacy kwargs (ignored) ───────────────────────────────────────
-    total_effect_threshold:  float | None = None,
-    single_effect_threshold: float | None = None,
-    rescue_proximity:        float | None = None,
-    activity_floor:          float | None = None,
-) -> str:
-    """Pair-case classification — returns one of :data:`CATEGORIES`.
-
-    Note ``annotated`` is required for the WT-vs-annotation prerequisite —
-    callers that don't pass it get ``"non-epistatic"`` (legacy fallback).
-    """
-    if annotated is None:
-        return "non-epistatic"
-    cls = _classify_site_full(
-        ref, [mut1, mut2], event, bool(annotated),
-        residual_threshold=residual_threshold,
-        high_band=high_band, low_band=low_band, near_wt=near_wt,
-    )[0]
-    return cls
+_LEGACY_KWARGS = ("total_effect_threshold", "single_effect_threshold",
+                  "rescue_proximity", "activity_floor")
 
 
-def _classify_site_multi(
-    ref: float, muts: list[float], event: float, residual: float,
-    *,
-    annotated: bool | None = None,
-    residual_threshold: float = RESIDUAL_THRESHOLD,
-    high_band:          float = HIGH_BAND,
-    low_band:           float = LOW_BAND,
-    near_wt:            float = NEAR_WT,
-    # legacy kwargs (ignored) ───────────────────────────────────────
-    total_effect_threshold:  float | None = None,
-    single_effect_threshold: float | None = None,
-    rescue_proximity:        float | None = None,
-    activity_floor:          float | None = None,
-) -> str:
-    if annotated is None:
-        return "non-epistatic"
-    cls = _classify_site_full(
-        ref, list(muts), event, bool(annotated),
-        residual_threshold=residual_threshold,
-        high_band=high_band, low_band=low_band, near_wt=near_wt,
-    )[0]
-    return cls
+def _warn_legacy(legacy: dict) -> None:
+    """Legacy threshold kwargs used to be accepted and *silently ignored*,
+    so a caller passing one believed the analysis had changed. Now: unknown
+    names raise, legacy names warn that they have no effect."""
+    unknown = set(legacy) - set(_LEGACY_KWARGS)
+    if unknown:
+        raise TypeError(f"unexpected keyword argument(s): {sorted(unknown)}")
+    passed = sorted(k for k, v in legacy.items() if v is not None)
+    if passed:
+        warnings.warn(
+            f"{passed} belong to the pre-3.1 classifier and have no effect; "
+            "use threshold / high_band / low_band / near_wt / rescue_drop.",
+            DeprecationWarning, stacklevel=3,
+        )
 
 
 def _classify_site_full(
@@ -275,6 +259,7 @@ def _classify_site_full(
     high_band:          float = HIGH_BAND,
     low_band:           float = LOW_BAND,
     near_wt:            float = NEAR_WT,
+    rescue_drop:        float | None = None,
 ) -> tuple[str, float, float, float, float, float, float]:
     """Return ``(classification, rescue_res, cryptic_rescue_res,
     deletion_synergy_res, cryptic_synergy_res,
@@ -323,7 +308,7 @@ def _classify_site_full(
                     deletion_synergy_res, cryptic_synergy_res, rve, rvi)
         # ── rescue
         if (
-            min_mut <= (ref - high_band)
+            min_mut <= (ref - (high_band if rescue_drop is None else rescue_drop))
             and abs(de) <= near_wt
             and rescue_res >= residual_threshold
         ):
@@ -367,20 +352,18 @@ def compute_site_residuals(
     low_band:           float = LOW_BAND,
     near_wt:            float = NEAR_WT,
     activity_min:       float = 0.0,
-    # legacy kwargs (silently accepted, ignored) ─────────────────────
-    total_effect_threshold:  float | None = None,
-    single_effect_threshold: float | None = None,
-    rescue_proximity:        float | None = None,
-    activity_floor:          float | None = None,
+    rescue_drop:        float | None = None,
+    **legacy,
 ) -> pd.DataFrame:
     """Per-site (ref, mut1, mut2, event, expected, residual, classification).
 
     See the module docstring for the 4-class definitions.
     """
+    _warn_legacy(legacy)
     return compute_site_residuals_multi(
         site_table, n_variants=2,
         threshold=threshold, high_band=high_band, low_band=low_band,
-        near_wt=near_wt, activity_min=activity_min,
+        near_wt=near_wt, activity_min=activity_min, rescue_drop=rescue_drop,
     )
 
 
@@ -393,11 +376,8 @@ def compute_site_residuals_multi(
     low_band:           float = LOW_BAND,
     near_wt:            float = NEAR_WT,
     activity_min:       float = 0.0,
-    # legacy kwargs (silently accepted, ignored) ─────────────────────
-    total_effect_threshold:  float | None = None,
-    single_effect_threshold: float | None = None,
-    rescue_proximity:        float | None = None,
-    activity_floor:          float | None = None,
+    rescue_drop:        float | None = None,
+    **legacy,
 ) -> pd.DataFrame:
     """N-variant per-site classification.
 
@@ -406,7 +386,8 @@ def compute_site_residuals_multi(
     the rules dictate (rescue: ``min`` of singles for high-band, ``max`` for
     low-band; synergies: requires *all* singles in the band).
     """
-    import numpy as _np
+    _warn_legacy(legacy)
+    drop = high_band if rescue_drop is None else rescue_drop
 
     wide = site_table_wide(site_table)
     required = {"ref", "event"} | {f"mut{i}" for i in range(1, n_variants + 1)}
@@ -418,24 +399,26 @@ def compute_site_residuals_multi(
 
     ref   = wide["ref"].to_numpy(dtype=float, copy=False)
     event = wide["event"].to_numpy(dtype=float, copy=False)
-    muts  = _np.column_stack([
+    muts  = np.column_stack([
         wide[f"mut{i}"].to_numpy(dtype=float, copy=False)
         for i in range(1, n_variants + 1)
     ])  # (N_sites, n_variants)
 
     # activity floor: drop sites that are totally silent across every context
-    abs_all = _np.maximum.reduce(
-        [_np.abs(ref), _np.abs(event)] + [_np.abs(muts[:, i]) for i in range(n_variants)]
+    abs_all = np.maximum.reduce(
+        [np.abs(ref), np.abs(event)] + [np.abs(muts[:, i]) for i in range(n_variants)]
     )
     keep = abs_all >= activity_min
     n_kept = int(keep.sum())
     if n_kept == 0:
         return pd.DataFrame(columns=[
             "position", "site_type", "annotated", "ref",
-            "mut1", "mut2", "event", "expected", "residual",
-            "classification",
+            *[f"mut{i}" for i in range(1, max(n_variants, 2) + 1)],
+            "event", "expected", "residual", "classification",
             "rescue_residual", "cryptic_rescue_residual",
             "deletion_synergy_residual", "cryptic_synergy_residual",
+            "residual_vs_expected", "residual_vs_individuals",
+            "expected_logit", "residual_logit",
         ])
 
     ref_k   = ref[keep]
@@ -463,8 +446,8 @@ def compute_site_residuals_multi(
 
     # ── rescue (annotated branch, only when del_syn doesn't claim the site)
     rescue = ann_ok & (
-        (min_mut <= (ref_k - high_band))
-        & (_np.abs(de) <= near_wt)
+        (min_mut <= (ref_k - drop))
+        & (np.abs(de) <= near_wt)
         & ((event_k - min_mut) >= threshold)
     ) & ~del_syn
 
@@ -482,7 +465,7 @@ def compute_site_residuals_multi(
         & ((max_mut - event_k) >= threshold)
     ) & ~cryp_syn
 
-    classification = _np.full(n_kept, "non-epistatic", dtype=object)
+    classification = np.full(n_kept, "non-epistatic", dtype=object)
     classification[del_syn]     = "deletion_synergy"
     classification[cryp_syn]    = "cryptic_synergy"
     classification[rescue]      = "rescue"
@@ -497,22 +480,35 @@ def compute_site_residuals_multi(
     cryptic_synergy_residual   = event_k   - expected    # joint above additive
 
     # Two general signed residuals, both with +ve = synergy, -ve = rescue.
-    zero = _np.zeros_like(event_k)
+    zero = np.zeros_like(event_k)
     # vs additive expected: classical residual (sign-flipped for cryptic)
-    rve = _np.where(annotated_k, expected - event_k, event_k - expected)
+    rve = np.where(annotated_k, expected - event_k, event_k - expected)
     # vs individual mutations: past worst (synergy) or best (rescue) single, 0 between.
     # Annotated: worst=min, best=max; Cryptic: worst=max, best=min.
-    syn_dist = _np.where(
+    syn_dist = np.where(
         annotated_k,
-        _np.maximum(min_mut - event_k, zero),    # event below worst-damaged single
-        _np.maximum(event_k - max_mut, zero),    # event above worst-cryptic single
+        np.maximum(min_mut - event_k, zero),    # event below worst-damaged single
+        np.maximum(event_k - max_mut, zero),    # event above worst-cryptic single
     )
-    res_dist = _np.where(
+    res_dist = np.where(
         annotated_k,
-        _np.maximum(event_k - max_mut, zero),    # event above best-preserved single
-        _np.maximum(min_mut - event_k, zero),    # event below least-active single
+        np.maximum(event_k - max_mut, zero),    # event above best-preserved single
+        np.maximum(min_mut - event_k, zero),    # event below least-active single
     )
     rvi = syn_dist - res_dist
+
+    # Logit-scale null: additivity on log-odds instead of raw probability.
+    # Probabilities saturate at 0 and 1, so the probability-scale `expected`
+    # can leave [0, 1] (ref=0, mut1=mut2=0.9 → expected 1.8) and produce large
+    # residuals that are pure saturation. Under the logit null, expected stays
+    # in (0, 1) and `residual_logit = event − expected_logit` is bounded.
+    def _logit(p):
+        p = np.clip(p, _EPS, 1 - _EPS)
+        return np.log(p) - np.log1p(-p)
+
+    logit_sum = _logit(muts_k).sum(axis=1) - (n_variants - 1) * _logit(ref_k)
+    expected_logit = 1.0 / (1.0 + np.exp(-logit_sum))
+    residual_logit = event_k - expected_logit
 
     out = pd.DataFrame({
         "position":       wide["position"].to_numpy()[keep].astype(int),
@@ -531,7 +527,11 @@ def compute_site_residuals_multi(
         "cryptic_synergy_residual":  cryptic_synergy_residual,
         "residual_vs_expected":      rve,
         "residual_vs_individuals":   rvi,
+        "expected_logit":            expected_logit,
+        "residual_logit":            residual_logit,
     })
+    for i in range(3, n_variants + 1):          # keep every single, not just two
+        out.insert(out.columns.get_loc("event"), f"mut{i}", muts_k[:, i - 1])
     return out
 
 
@@ -559,20 +559,16 @@ def classify_pair(site_residuals: pd.DataFrame) -> str:
     if df.empty:
         return "non-epistatic"
 
-    # pick the class-specific residual for each row
-    def _mag(row) -> float:
-        col = _CLASS_RESIDUAL_COL.get(row.classification)
-        return float(row[col]) if col and col in row.index else 0.0
-
-    mags = df.apply(_mag, axis=1)
-    best_idx = mags.idxmax()
-    tied = df[mags == mags.loc[best_idx]]
-    if len(tied) > 1:
-        tied = tied.assign(_pri=tied.classification.map(_PRIORITY))
-        best = tied.sort_values("_pri").iloc[0]
-    else:
-        best = df.loc[best_idx]
-    return str(best.classification)
+    # Pick each row's class-specific residual without a Python-level apply:
+    # one masked column lookup per class.
+    mags = pd.Series(0.0, index=df.index)
+    for cls, col in _CLASS_RESIDUAL_COL.items():
+        if col in df.columns:
+            sel = df.classification == cls
+            mags[sel] = df.loc[sel, col].astype(float)
+    best = mags.max()
+    tied = df[mags == best]
+    return str(min(tied.classification, key=_PRIORITY.__getitem__))
 
 
 def _max_class_residual(site_residuals: pd.DataFrame, cls: str) -> float:
@@ -600,6 +596,7 @@ def summarize_residuals(site_residuals: pd.DataFrame) -> dict:
             "max_cryptic_synergy_residual":  0.0,
             "max_synergy_residual":          0.0,
             "max_abs_residual":    0.0,
+            "max_abs_residual_logit": 0.0,
             "max_abs_event_delta": 0.0,
             "pair_classification": "non-epistatic",
         }
@@ -622,6 +619,8 @@ def summarize_residuals(site_residuals: pd.DataFrame) -> dict:
             _max_class_residual(site_residuals, "cryptic_synergy"),
         ),
         "max_abs_residual":     float(site_residuals.residual.abs().max()),
+        "max_abs_residual_logit": (float(site_residuals.residual_logit.abs().max())
+                                   if "residual_logit" in site_residuals else float("nan")),
         "max_abs_event_delta":  float(delta_event.max()),
         "pair_classification":  classify_pair(site_residuals),
     }

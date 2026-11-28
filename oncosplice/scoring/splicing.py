@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List
 
+import numpy as np
 import pandas as pd
 
 DEFAULT_DELTA_THRESHOLD = 0.25  # Oncosplice paper default
@@ -132,28 +133,24 @@ def classify_missplicing(
     if "ref" not in wide.columns:
         raise ValueError("site_table must include the 'ref' context.")
 
+    # Vectorised: boolean masks over the whole table, then build event
+    # objects only for the (few) rows that pass. `iterrows` over a 15-kb
+    # window took ~1 s; this takes milliseconds.
+    ref_p = wide["ref"].astype(float).fillna(0.0).to_numpy()
+    var_p = wide[context].astype(float).fillna(0.0).to_numpy()
+    delta = var_p - ref_p
+    annotated = wide["annotated"].astype(bool).to_numpy()
+    missed = annotated & (delta <= -threshold)
+    discovered = ~annotated & (delta >= threshold)
     events: List[MissplicingEvent] = []
-    for _, row in wide.iterrows():
-        ref_p = float(row["ref"]) if pd.notna(row["ref"]) else 0.0
-        var_p = float(row[context]) if pd.notna(row[context]) else 0.0
-        delta = var_p - ref_p
-        annotated = bool(row["annotated"])
-        site_type = str(row["site_type"])
-
-        if annotated and delta <= -threshold:
-            events.append(MissplicingEvent(
-                position=int(row["position"]),
-                site_type=site_type,
-                event_type=f"missed_{site_type}",
-                ref_prob=ref_p, var_prob=var_p, delta=delta,
-            ))
-        elif (not annotated) and delta >= threshold:
-            events.append(MissplicingEvent(
-                position=int(row["position"]),
-                site_type=site_type,
-                event_type=f"discovered_{site_type}",
-                ref_prob=ref_p, var_prob=var_p, delta=delta,
-            ))
+    pos = wide["position"].to_numpy()
+    st = wide["site_type"].astype(str).to_numpy()
+    for i in np.flatnonzero(missed | discovered):
+        kind = "missed" if missed[i] else "discovered"
+        events.append(MissplicingEvent(
+            position=int(pos[i]), site_type=st[i], event_type=f"{kind}_{st[i]}",
+            ref_prob=float(ref_p[i]), var_prob=float(var_p[i]), delta=float(delta[i]),
+        ))
 
     events.sort(key=lambda e: abs(e.delta), reverse=True)
     return events

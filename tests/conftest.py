@@ -104,3 +104,124 @@ def make_engine():
         )
 
     return _make
+
+
+# ── Fake genome: test the whole engine without seqmat data files ─────────────
+
+class LocalHashPredictor(SplicingPredictor):
+    """A deterministic, *translation-equivariant* stand-in for a CNN.
+
+    The output at each position is a function of the bases within ±``width``
+    of it only (like a dilated CNN's receptive field), so it exercises the
+    same exactness assumptions the engine's planner relies on. ``width`` must
+    be ≤ ``context_length``.
+    """
+
+    name = "localhash"
+
+    def __init__(self, context_length: int = 200, width: int = 150, equivariant: bool = True):
+        assert width <= context_length
+        self._cl, self._w = context_length, width
+        self.translation_equivariant = equivariant
+        self.seen_lengths: list[int] = []
+
+    @property
+    def context_length(self) -> int:
+        return self._cl
+
+    def is_available(self) -> bool:
+        return True
+
+    def predict_one(self, sequence: str) -> SplicingPrediction:
+        from oncosplice.engines._common import encode
+        self.seen_lengths.append(len(sequence))
+        codes = encode(sequence).astype(np.int64)
+        csum = np.concatenate([[0], np.cumsum(codes * (codes + 3))])
+        n = len(sequence) - 2 * self._cl
+        i = np.arange(n) + self._cl
+        win = csum[i + self._w + 1] - csum[i - self._w]
+        donor = ((win * 0.6180339) % 1.0) ** 6           # mostly small, some high
+        acceptor = ((win * 0.4142135) % 1.0) ** 6
+        # Make annotated-looking strong sites where a motif sits.
+        gt = (codes[i + 1] == 3) & (codes[i + 2] == 4)
+        ag = (codes[i - 2] == 1) & (codes[i - 1] == 3)
+        donor = np.where(gt, np.maximum(donor, 0.9 * ((win % 7) > 2)), donor * 0.05)
+        acceptor = np.where(ag, np.maximum(acceptor, 0.9 * ((win % 5) > 1)), acceptor * 0.05)
+        return SplicingPrediction(acceptor=acceptor.astype(np.float32), donor=donor.astype(np.float32))
+
+
+G0, G1 = 1_000_000, 1_300_000
+
+
+@pytest.fixture(scope="session")
+def genome():
+    rng = np.random.default_rng(7)
+    return "".join(rng.choice(list("ACGT"), G1 - G0 + 1))
+
+
+class FakeTranscript:
+    def __init__(self, genome: str, tid: str = "ENST_FAKE", start: int = G0 + 1000,
+                 end: int = G1 - 1000, all_n: bool = False):
+        self.genome, self.transcript_id = genome, tid
+        self.transcript_start, self.transcript_end = start, end
+        self.rev, self.all_n = False, all_n
+        self.protein = ""
+        self.pre_mrna = None
+        # Annotated sites at real motif positions inside the gene.
+        g = genome
+        self.donors = [G0 + k - 1 for k in range(5000, len(g) - 5000, 9973) if g[k:k + 2] == "GT"][:20]
+        self.acceptors = [G0 + k + 2 for k in range(5000, len(g) - 5000, 7919) if g[k:k + 2] == "AG"][:20]
+
+    def clone(self):
+        t = FakeTranscript.__new__(FakeTranscript)
+        t.__dict__.update(self.__dict__)
+        t.pre_mrna = None
+        return t
+
+    def generate_mature_mrna(self):
+        return self
+
+    def generate_protein(self):
+        return self
+
+    def generate_pre_mrna(self, region_start, region_end):
+        from seqmat import SeqMat
+        s, e = max(region_start, G0), min(region_end, G1)
+        seq = "N" * (e - s + 1) if self.all_n else self.genome[s - G0:e - G0 + 1]
+        self.pre_mrna = SeqMat(seq, indices=np.arange(s, e + 1))
+        return self
+
+
+class FakeGene:
+    def __init__(self, transcripts):
+        self._t = {t.transcript_id: t for t in transcripts}
+        self.primary_transcript = transcripts[0].transcript_id
+        self.transcripts = dict.fromkeys(self._t)
+        self.gene_name = "FAKE"
+
+    def transcript(self, tid):
+        return self._t[tid].clone()
+
+
+@pytest.fixture
+def fake_engine(genome):
+    """Factory → OncospliceEngine on a 300-kb random 'FAKE' gene (chr 1)."""
+    from oncosplice.engine import OncospliceEngine
+
+    def _make(predictor=None, gene=None, **kwargs):
+        eng = OncospliceEngine(splicing_engine=predictor or LocalHashPredictor(), **kwargs)
+        g = gene or FakeGene([FakeTranscript(genome)])
+        eng._load_gene = lambda name: g
+        return eng
+
+    return _make
+
+
+def ref_at(genome: str, p: int) -> str:
+    return genome[p - G0]
+
+
+def snv(genome: str, p: int, alt: str | None = None) -> str:
+    r = ref_at(genome, p)
+    alt = alt or {"A": "C", "C": "G", "G": "T", "T": "A"}[r]
+    return f"FAKE:1:{p}:{r}:{alt}"

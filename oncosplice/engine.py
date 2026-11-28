@@ -2,11 +2,11 @@
 
 The engine wires together:
 
-- a :class:`SplicingPredictor` from :mod:`oncosplice.engines` (SpliceAI-Keras,
+- a :class:`SplicingPredictor` from :mod:`oncosplice.engines` (SpliceAI,
   OpenSpliceAI, Pangolin, Spliceformer, or any ensemble)
 - ``seqmat`` for gene / transcript / pre-mRNA handling
-- ``geney``'s ``SpliceSimulator`` for alternative-isoform enumeration (the
-  protein library step from the Oncosplice paper)
+- (optional) ``geney``'s ``SpliceSimulator`` for alternative-isoform
+  enumeration — the protein-library step from the Oncosplice paper
 - the scoring primitives in :mod:`oncosplice.scoring`
 
 Public API:
@@ -14,19 +14,45 @@ Public API:
 - :meth:`analyze_single`  — one mutation → :class:`SingleVariantResult`
 - :meth:`analyze_pair`    — two mutations → :class:`DoubleVariantResult`
 - :meth:`analyze_multi`   — N mutations → :class:`MultiVariantResult`
-- :meth:`scan`            — batched residual scan over many constructs
-- :meth:`score_pairs_dataframe` — convenience wrapper for analyse_pair on a DataFrame
+- :meth:`scan`            — batched residual scan over many constructs (one gene)
+- :meth:`classify_dataframe` — bulk classification of a DataFrame (any genes)
+- :meth:`score_pairs_dataframe` — per-pair :meth:`analyze_pair` over a DataFrame
 
-The legacy 3.0.0 names ``scan_pairs_residuals*`` / ``scan_multi_residuals*`` were
-consolidated into :meth:`scan` (single dispatch on construct size).
+How predictions are planned (3.3.0)
+-----------------------------------
+Every construct (1..N variants) gets a *biological window*: its variants ±
+``margin`` bp (``margin = 7500 − context_length``, 2 500 bp for SpliceAI-family
+models). Within that window we need the reference, each single mutant, and the
+joint mutant, aligned by genomic coordinate.
+
+For translation-equivariant models (all dilated CNNs) three exact shortcuts
+apply, because the output at a position depends only on the sequence within
+±``context_length`` of it:
+
+1. **Shared reference.** The reference is predicted once per cluster of nearby
+   windows and sliced — the slice equals a local prediction.
+2. **Reusable singles.** Each unique variant is predicted once on its own
+   ±``max(margin, context_length)`` window. Outside that window its prediction
+   equals the reference exactly, so it can be reused by every construct.
+3. **Far-apart variants.** If no two variants of a construct lie within
+   ``2·context_length`` of each other, no splice site "sees" two variants, so
+   the joint prediction equals ``ref + Σ (mut_i − ref)`` exactly; it is
+   computed instead of predicted, and the construct is reported with
+   ``interaction_possible = False``.
+
+Models with global context (``translation_equivariant = False``, e.g.
+Spliceformer) get every context of a construct predicted on that construct's
+own window, with no sharing.
 """
 from __future__ import annotations
 
 import csv as _csv
 import logging
+import warnings
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -58,44 +84,157 @@ from .scoring.splicing import (
     missplicing_to_dict,
     site_table_wide,
 )
-from .variants import Variant, VariantPair
+from .variants import Variant
 
 logger = logging.getLogger(__name__)
 
-SPLICING_CONTEXT_BP = 7500  # half-window for the local pre-mRNA region
+SPLICING_CONTEXT_BP = 7500  # legacy half-window; margin = this − context_length
+MAX_N_FRACTION = 0.5        # above this, the genome sequence is treated as missing
+
+Mut = Tuple[int, str, str]
+RefMismatchPolicy = Literal["raise", "warn", "force"]
+
+_SITE_TABLE_COLUMNS = ["position", "site_type", "context", "prob", "annotated"]
 
 
-def _apply_mut_safely(pre_mrna, pos: int, ref: str, alt: str) -> None:
-    """Apply a single mutation to a seqmat pre-mRNA, tolerating reference mismatches.
+class RefMismatchError(ValueError):
+    """A variant's REF allele does not match the reference genome."""
 
-    seqmat's ``apply_mutations`` is strict by default — it raises on ref mismatch.
-    Two fallback strategies match what TCGA-style pipelines need:
 
-    1. If the seqmat version accepts a ``permissive=True`` kwarg, use it.
-    2. Otherwise re-try as a pure insertion (``ref=''``) at the same position,
-       which lets the variant land even if the upstream ref differs from the
-       genome build.
+class GenomeUnavailableError(RuntimeError):
+    """The reference sequence came back (mostly) as ``N`` — genome not configured."""
 
-    This used to live in ``geney._apply_mutation_safe``; inlined here to drop
-    the geney runtime dependency for the core classification path.
+
+# ---------------------------------------------------------------------------
+# Mutation application
+# ---------------------------------------------------------------------------
+
+def _apply_mutation(pre_mrna, pos: int, ref: str, alt: str,
+                    on_ref_mismatch: RefMismatchPolicy = "raise") -> None:
+    """Apply one ``(pos, ref, alt)`` to a seqmat pre-mRNA — or fail loudly.
+
+    Up to 3.2.x this silently fell through three fallbacks, the last of which
+    swallowed every exception, so a variant whose REF did not match the genome
+    was *not applied at all* and the prediction equalled the reference (a
+    zero-delta, "non-epistatic" call nobody could tell from a true negative).
+
+    ``on_ref_mismatch``:
+      - ``"raise"`` (default): raise :class:`RefMismatchError`.
+      - ``"warn"``: warn, then substitute anyway (``permissive_ref=True``).
+      - ``"force"``: substitute anyway, silently.
     """
+    idx = pre_mrna.index
+    lo, hi = int(np.min(idx)), int(np.max(idx))
+    if not lo <= pos <= hi:
+        # seqmat silently skips out-of-window mutations; never let that happen.
+        raise ValueError(f"mutation at {pos} lies outside the sequence window [{lo}, {hi}]")
+    n_before = len(getattr(pre_mrna, "mutations", []) or [])
     try:
         pre_mrna.apply_mutations((pos, ref, alt))
-        return
-    except Exception as exc:  # noqa: BLE001
-        msg = str(exc).lower()
-        if "mismatch" not in msg and "ref" not in msg:
+    except ValueError as exc:
+        if "mismatch" not in str(exc).lower():
             raise
-    try:
-        pre_mrna.apply_mutations((pos, ref, alt), permissive=True)
-        return
-    except TypeError:
-        pass
-    try:
-        pre_mrna.apply_mutations((pos, "", alt))
-    except Exception:
-        # Last-resort no-op — the prediction will reflect the un-mutated context.
-        pass
+        msg = f"REF allele mismatch at {pos}: variant says {ref!r}, reference genome differs"
+        if on_ref_mismatch == "raise":
+            raise RefMismatchError(
+                msg + " (wrong genome build or minus-strand allele? pass "
+                "on_ref_mismatch='warn' to substitute anyway)"
+            ) from exc
+        if on_ref_mismatch == "warn":
+            warnings.warn(msg + "; substituting anyway.", RuntimeWarning, stacklevel=4)
+        pre_mrna.apply_mutations((pos, ref, alt), permissive_ref=True)
+    if ref != alt and len(getattr(pre_mrna, "mutations", []) or []) == n_before:
+        raise RuntimeError(f"seqmat did not apply mutation {pos}:{ref}>{alt}")
+
+
+def _variant_span(v: Variant) -> Tuple[int, int]:
+    """Genomic interval touched by a variant (REF bases; insertions → one base)."""
+    n_ref = 0 if v.ref == "-" else len(v.ref)
+    return v.pos, v.pos + max(n_ref, 1) - 1
+
+
+def _canonical_variants(mut_ids: Iterable[str]) -> List[Variant]:
+    """Parse, sort by (pos, ref, alt) and validate one construct."""
+    vs = sorted((Variant.from_id(m) for m in mut_ids), key=lambda v: (v.pos, v.ref, v.alt))
+    if not vs:
+        raise ValueError("empty construct")
+    gene, chrom = vs[0].gene, vs[0].chrom
+    for v in vs[1:]:
+        if v.gene != gene or v.chrom != chrom:
+            raise ValueError(
+                f"all variants of a construct must share gene and chromosome; got "
+                f"{[(x.gene, x.chrom) for x in vs]}"
+            )
+    for a, b in zip(vs, vs[1:]):
+        if _variant_span(b)[0] <= _variant_span(a)[1]:
+            raise ValueError(f"overlapping variants in one construct: {a.mut_id} and {b.mut_id}")
+    return vs
+
+
+def canonical_construct_id(construct: Union[str, Sequence[str]]) -> str:
+    """Canonical ``|``-joined id: normalised alleles, sorted by position.
+
+    ``"KRAS:12:200:g:t | KRAS:12:100:A:C"`` → ``"KRAS:12:100:A:C|KRAS:12:200:G:T"``.
+    This is the key used by :meth:`OncospliceEngine.scan` output and checkpoints.
+    """
+    parts = construct.split("|") if isinstance(construct, str) else list(construct)
+    return "|".join(v.mut_id for v in _canonical_variants(p for p in parts if p.strip()))
+
+
+# ---------------------------------------------------------------------------
+# Prediction planning
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _Construct:
+    variants: List[Variant]
+    lo: int                               # biological window (inclusive)
+    hi: int
+    construct_id: str = field(init=False)
+
+    def __post_init__(self):
+        self.construct_id = "|".join(v.mut_id for v in self.variants)
+
+    @property
+    def muts(self) -> List[Mut]:
+        return [(v.pos, v.ref, v.alt) for v in self.variants]
+
+
+@dataclass
+class _ContextArrays:
+    """Per-construct donor/acceptor arrays on ``positions`` for each context."""
+    positions: np.ndarray
+    donor: Dict[str, np.ndarray]
+    acceptor: Dict[str, np.ndarray]
+    interaction_possible: bool = True
+
+
+def _merge_intervals(intervals: List[Tuple[int, int]], gap: int) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for lo, hi in sorted(intervals):
+        if out and lo <= out[-1][1] + gap:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _site_table_from_arrays(arr: _ContextArrays, ann_d: set, ann_a: set) -> pd.DataFrame:
+    """Long-format site table straight from aligned numpy arrays (no melt)."""
+    pos = arr.positions
+    ctxs = list(arr.donor)
+    n, k = len(pos), len(ctxs)
+    frames = []
+    for site_type, probs, ann in (("donor", arr.donor, ann_d), ("acceptor", arr.acceptor, ann_a)):
+        annotated = np.isin(pos, np.fromiter(ann, dtype=np.int64, count=len(ann))) if ann else np.zeros(n, bool)
+        frames.append(pd.DataFrame({
+            "position": np.tile(pos, k),
+            "site_type": site_type,
+            "context": np.repeat(ctxs, n),
+            "prob": np.concatenate([probs[c] for c in ctxs]).astype(float),
+            "annotated": np.tile(annotated, k),
+        }))
+    return pd.concat(frames, ignore_index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -110,18 +249,28 @@ class OncospliceEngine:
     splicing_engine
         Name (or :class:`SplicingPredictor` instance) for splice-site
         prediction. Accepted names: ``"openspliceai"`` (default),
-        ``"spliceai_keras"``, ``"pangolin"``, ``"spliceformer"``,
-        ``"average"``, ``"ensemble:a,b,c"``. See :mod:`oncosplice.engines`.
+        ``"spliceai_pytorch"`` (alias ``"spliceai"``), ``"pangolin"``,
+        ``"spliceformer"``, ``"average"``, ``"ensemble:a,b,c"``.
+        See :mod:`oncosplice.engines`.
     organism
         Genome build for ``seqmat`` (default ``"hg38"``).
     device
         Override device hint forwarded to the predictor.
     delta_threshold
-        Per-site Δprob threshold for missplicing classification (paper default 0.25).
+        Per-site Δprob threshold for missplicing classification (default 0.25,
+        the Oncosplice paper's value).
     residual_threshold
-        |residual| threshold for site-level epistasis classification (paper default 0.25).
+        Minimum mechanism residual for the epistasis classes (default 0.10;
+        see :mod:`oncosplice.scoring.epistasis`).
+    on_ref_mismatch
+        What to do when a variant's REF allele disagrees with the genome:
+        ``"raise"`` (default), ``"warn"`` (substitute anyway, with a warning) or
+        ``"force"`` (substitute silently). In :meth:`scan` a raised mismatch
+        becomes that construct's ``error``.
     gene_cache_size
         LRU cache size for ``seqmat.Gene`` objects.
+    n_ensemble
+        Use only the first ``k`` ensemble members (faster, noisier).
     """
 
     def __init__(
@@ -131,15 +280,16 @@ class OncospliceEngine:
         device: Optional[str] = None,
         delta_threshold: float = DEFAULT_DELTA_THRESHOLD,
         residual_threshold: float = DEFAULT_RESIDUAL_THRESHOLD,
+        on_ref_mismatch: RefMismatchPolicy = "raise",
         gene_cache_size: int = 32,
         n_ensemble: Optional[int] = None,
     ):
+        if on_ref_mismatch not in ("raise", "warn", "force"):
+            raise ValueError(f"on_ref_mismatch must be raise/warn/force, got {on_ref_mismatch!r}")
         if isinstance(splicing_engine, SplicingPredictor):
             self.predictor: SplicingPredictor = splicing_engine
         else:
             kwargs = {"device": device} if device is not None else {}
-            # n_ensemble: None → full ensemble (default); k → first k models
-            # (SpliceAI/OpenSpliceAI only; single-model engines accept+ignore).
             if n_ensemble is not None:
                 kwargs["n_ensemble"] = n_ensemble
             self.predictor = get_predictor(splicing_engine, **kwargs)
@@ -147,8 +297,21 @@ class OncospliceEngine:
         self.organism = organism
         self.delta_threshold = float(delta_threshold)
         self.residual_threshold = float(residual_threshold)
+        self.on_ref_mismatch = on_ref_mismatch
         self._gene_cache: "OrderedDict[Tuple[str, str], object]" = OrderedDict()
         self._gene_cache_max = int(gene_cache_size)
+
+    # ------------------------------------------------------------------
+    # Geometry
+    # ------------------------------------------------------------------
+    @property
+    def margin(self) -> int:
+        """bp of biological window kept around every variant."""
+        return max(SPLICING_CONTEXT_BP - self.predictor.context_length, 250)
+
+    def _window(self, variants: Sequence[Variant]) -> Tuple[int, int]:
+        spans = [_variant_span(v) for v in variants]
+        return min(s[0] for s in spans) - self.margin, max(s[1] for s in spans) + self.margin
 
     # ------------------------------------------------------------------
     # Reference-side helpers (gene / transcript / pre-mRNA)
@@ -165,177 +328,21 @@ class OncospliceEngine:
         self._gene_cache[key] = gene
         return gene
 
-    def _select_transcript(self, gene, central_pos: int, transcript_id: Optional[str]):
+    def _prepare_reference(self, gene_name: str, positions: Sequence[int],
+                           transcript_id: Optional[str]) -> Tuple[object, object]:
+        """Load gene, pick the transcript spanning the most ``positions``.
+
+        Returns ``(ref_transcript, ref_pre)``: the first carries the mature mRNA
+        and protein; the second is a clone used as the template for every
+        pre-mRNA window (:meth:`_make_padded_seq` generates its own region).
+        """
         from ._geney_compat import select_transcript
-        return select_transcript(gene, central_pos, transcript_id)
-
-    def _prepare_reference(self, gene_name: str, central_pos: int,
-                           transcript_id: Optional[str], window_lo: int,
-                           window_hi: int) -> Tuple[object, object]:
-        """Load gene, pick transcript, generate mature mRNA + protein + pre-mRNA window.
-
-        Returns ``(ref_transcript, ref_pre_mrna_transcript)`` — two clones; the
-        first carries protein/mature_mrna, the second has a pre_mRNA over the
-        requested window.
-        """
         gene = self._load_gene(gene_name)
-        ref = self._select_transcript(gene, central_pos, transcript_id)
+        ref = select_transcript(gene, list(positions), transcript_id)
         if ref is None:
-            raise ValueError(
-                f"No transcript of {gene_name} contains position {central_pos}."
-            )
+            raise ValueError(f"No transcript of {gene_name} spans positions {sorted(set(positions))[:5]}.")
         ref = ref.generate_mature_mrna().generate_protein()
-        ref_pre = ref.clone()
-        ref_pre.generate_pre_mrna(region_start=window_lo, region_end=window_hi)
-        return ref, ref_pre
-
-    # ------------------------------------------------------------------
-    # Splicing prediction — uniform across all contexts and engines
-    # ------------------------------------------------------------------
-    def _make_padded_seq(self, ref_pre, center: int, mutations: Sequence[Tuple[int, str, str]],
-                         *, min_analysis_half: int = 0,
-                        ) -> Tuple[str, np.ndarray]:
-        """Apply mutations to a pre-mRNA clone, then build a padded ACGTN
-        string and the genomic-position index for the biological (un-padded)
-        region the predictor will return values for.
-
-        The output sequence is ``2 * full_half + 1`` bp wide, where
-        ``full_half = cl + analysis_half`` — ``cl`` bp of context that the
-        predictor consumes plus ``analysis_half`` bp of biological region we
-        actually want predictions for on each side. Returns
-        ``(padded_sequence, biological_indices)`` with
-        ``len(biological_indices) == len(padded_sequence) - 2*cl``.
-
-        ``analysis_half`` always expands so that every mutation in ``mutations``
-        sits at least ``base_margin`` bp inside the biological window — otherwise
-        a mutation far from ``center`` would fall outside the predicted region
-        and silently produce a zero delta. ``min_analysis_half`` lets a caller
-        force a wider (shared) window so that the reference context and every
-        mutant context align position-for-position (required by ``scan`` /
-        ``analyze_pair`` / ``analyze_multi``, which compare ref vs mutant).
-        """
-        cl = self.predictor.context_length
-        # Base biological half-window: ±(SPLICING_CONTEXT_BP − cl) for short-
-        # context models (SpliceAI/Pangolin: ±2500); a floor of 250 for long-
-        # context models (Spliceformer: cl=20000). This is the margin each
-        # mutation is guaranteed around itself (matches analyze_single).
-        base_margin = max(SPLICING_CONTEXT_BP - cl, 250)
-        analysis_half = max(base_margin, int(min_analysis_half))
-        if mutations:
-            span = max(abs(int(pos) - center) for pos, _, _ in mutations)
-            analysis_half = max(analysis_half, span + base_margin)
-        full_half = cl + analysis_half
-
-        t = ref_pre.clone()
-        t.generate_pre_mrna(region_start=center - full_half,
-                            region_end=center + full_half)
-        for pos, ref, alt in mutations:
-            _apply_mut_safely(t.pre_mrna, pos, ref, alt)
-
-        pm = t.pre_mrna
-        target = pm.clone(center - full_half, center + full_half)
-        seq, indices = target.seq, target.index
-
-        # N-pad if we're at a chromosome edge.
-        rel_pos = int(np.abs(indices - center).argmin())
-        left_missing  = max(0, full_half - rel_pos)
-        right_missing = max(0, full_half - (len(seq) - rel_pos))
-        if left_missing or right_missing:
-            step = -1 if pm.rev else 1
-            left_pad = (np.arange(indices[0] - step * left_missing, indices[0], step)
-                        if left_missing else np.array([], dtype=indices.dtype))
-            right_pad = (np.arange(indices[-1] + step,
-                                   indices[-1] + step * (right_missing + 1), step)
-                         if right_missing else np.array([], dtype=indices.dtype))
-            seq = "N" * left_missing + seq + "N" * right_missing
-            indices = np.concatenate([left_pad, indices, right_pad])
-
-        # Predictor output corresponds to indices[cl:-cl] (drops the context
-        # that the predictor consumed on each side of the input).
-        biological_indices = indices[cl:-cl] if cl else indices
-        return seq.upper(), biological_indices
-
-    def _predict_context(self, ref_pre, center: int, mutations: Sequence[Tuple[int, str, str]],
-                         *, min_analysis_half: int = 0,
-                         ) -> Tuple[pd.Series, pd.Series]:
-        """Run the predictor for one context. Returns donor & acceptor Series
-        indexed by genomic position.
-        """
-        seq, idx = self._make_padded_seq(ref_pre, center, mutations,
-                                         min_analysis_half=min_analysis_half)
-        pred = self.predictor.predict(seq)
-        if pred.length != len(idx):
-            raise RuntimeError(
-                f"predictor output length ({pred.length}) does not match index "
-                f"length ({len(idx)}) — engine={self.splicing_engine!r}"
-            )
-        donor    = pd.Series(pred.donor,    index=idx)
-        acceptor = pd.Series(pred.acceptor, index=idx)
-        # Drop duplicate positions (windows may overlap at gene-edge padding).
-        donor    = donor[~donor.index.duplicated(keep="first")]
-        acceptor = acceptor[~acceptor.index.duplicated(keep="first")]
-        return donor, acceptor
-
-    # ------------------------------------------------------------------
-    # site_table assembly (long format) — uniform across pair / multi
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _assemble_site_table(
-        context_predictions: "dict[str, tuple[pd.Series, pd.Series]]",
-        annotated_donors:    set,
-        annotated_acceptors: set,
-    ) -> pd.DataFrame:
-        """Build the canonical long-format site_table from per-context predictions.
-
-        ``context_predictions``: ordered dict ``{ctx_name: (donor_series, acceptor_series)}``.
-        Returns a DataFrame with columns [position, site_type, context, prob, annotated].
-        """
-        # Intersect all indices so every context has a value at every reported site.
-        ctxs = list(context_predictions.keys())
-        if not ctxs:
-            return pd.DataFrame(columns=["position", "site_type", "context", "prob", "annotated"])
-
-        # Vectorized assembly: build one wide frame per site_type with
-        # contexts as columns, then melt → long. Avoids the per-(pos,ctx) dict
-        # construction that dominated `scan()` runtime on real genes.
-        frames = []
-        ctx_names = list(context_predictions.keys())
-        for site_type, ann_set in (("donor", annotated_donors),
-                                    ("acceptor", annotated_acceptors)):
-            # Union of positions across all contexts + the annotation set
-            # (annotated sites must always appear — see CREBBP A 3,758,048
-            # bug where a deletion-induced gap dropped the canonical site).
-            all_positions = set()
-            for _ctx, (d, a) in context_predictions.items():
-                s = d if site_type == "donor" else a
-                all_positions.update(s.index.to_numpy().astype(int).tolist())
-            all_positions.update(int(p) for p in ann_set)
-            if not all_positions:
-                continue
-            positions = sorted(all_positions)
-            idx = pd.Index(positions, dtype="int64")
-
-            # Wide frame: one column per context, missing positions = 0.0
-            cols = {"position": positions}
-            for ctx, (d, a) in context_predictions.items():
-                s = d if site_type == "donor" else a
-                cols[ctx] = s.reindex(idx, fill_value=0.0).to_numpy(dtype=float)
-            wide = pd.DataFrame(cols)
-            wide["site_type"] = site_type
-            wide["annotated"] = wide["position"].isin(ann_set)
-
-            # Melt to long format expected downstream.
-            long = wide.melt(
-                id_vars=["position", "site_type", "annotated"],
-                value_vars=ctx_names,
-                var_name="context",
-                value_name="prob",
-            )
-            frames.append(long)
-
-        if not frames:
-            return pd.DataFrame(columns=["position", "site_type", "context", "prob", "annotated"])
-        return pd.concat(frames, ignore_index=True)
+        return ref, ref.clone()
 
     @staticmethod
     def _annotated_sets(ref_transcript) -> Tuple[set, set]:
@@ -343,6 +350,179 @@ class OncospliceEngine:
         a = getattr(ref_transcript, "acceptors", None)
         return (set(int(x) for x in (d if d is not None else [])),
                 set(int(x) for x in (a if a is not None else [])))
+
+    # ------------------------------------------------------------------
+    # Sequences
+    # ------------------------------------------------------------------
+    def _make_padded_seq(self, ref_pre, lo: int, hi: int,
+                         mutations: Sequence[Mut] = ()) -> Tuple[str, np.ndarray]:
+        """Mutated sequence for biological window ``[lo, hi]`` plus its index.
+
+        Returns ``(sequence, biological_indices)``: ``sequence`` carries
+        ``context_length`` bp of real flank on each side (N only past a
+        chromosome end); ``biological_indices`` are the genomic coordinates of
+        the predictor's output, one per output position (inserted bases repeat
+        their anchor coordinate; deleted bases are absent).
+        """
+        cl = self.predictor.context_length
+        start, end = lo - cl, hi + cl
+        t = ref_pre.clone()
+        t.generate_pre_mrna(region_start=start, region_end=end)
+        pm = t.pre_mrna
+        for pos, ref, alt in mutations:
+            _apply_mutation(pm, int(pos), ref, alt, self.on_ref_mismatch)
+
+        seq, indices = pm.seq, np.asarray(pm.index)
+        # N-pad past chromosome ends (seqmat clips the region there).
+        low_missing = max(0, int(indices.min()) - start)
+        high_missing = max(0, end - int(indices.max()))
+        if low_missing or high_missing:
+            low_pad = np.arange(start, start + low_missing)
+            high_pad = np.arange(end - high_missing + 1, end + 1)
+            if getattr(pm, "rev", False):
+                seq = "N" * high_missing + seq + "N" * low_missing
+                indices = np.concatenate([high_pad[::-1], indices, low_pad[::-1]])
+            else:
+                seq = "N" * low_missing + seq + "N" * high_missing
+                indices = np.concatenate([low_pad, indices, high_pad])
+
+        seq = seq.upper()
+        bio = seq[cl:len(seq) - cl] if cl else seq
+        if bio and bio.count("N") / len(bio) > MAX_N_FRACTION:
+            raise GenomeUnavailableError(
+                f"reference sequence for [{lo}, {hi}] is {bio.count('N') / len(bio):.0%} N — "
+                "the genome FASTA is probably not configured for seqmat "
+                "(see seqmat.setup_genomics_data / seqmat.set_fasta_path)."
+            )
+        biological_indices = indices[cl:len(indices) - cl] if cl else indices
+        return seq, biological_indices.astype(np.int64)
+
+    # ------------------------------------------------------------------
+    # Planning + batched prediction
+    # ------------------------------------------------------------------
+    def _predict_constructs(
+        self, ref_pre, constructs: List[_Construct],
+    ) -> Dict[str, Union[_ContextArrays, Exception]]:
+        """Predict every context of every construct in one batched call.
+
+        Returns ``{construct_id: _ContextArrays | Exception}`` — a construct
+        whose sequence could not be built (e.g. a REF mismatch) maps to the
+        exception instead of aborting the batch.
+        """
+        cl = self.predictor.context_length
+        equivariant = bool(getattr(self.predictor, "translation_equivariant", True))
+        single_half = max(self.margin, cl)
+
+        jobs: Dict[tuple, Tuple[int, int, Tuple[Mut, ...]]] = {}
+
+        def add(key, lo, hi, muts):
+            jobs.setdefault(key, (lo, hi, tuple(muts)))
+
+        def far_apart(c: _Construct) -> bool:
+            spans = [_variant_span(v) for v in c.variants]
+            return all(b[0] - a[1] > 2 * cl for a, b in zip(spans, spans[1:]))
+
+        ref_clusters: List[Tuple[int, int]] = []
+        if equivariant:
+            ref_clusters = _merge_intervals([(c.lo, c.hi) for c in constructs], gap=2 * cl)
+            for lo, hi in ref_clusters:
+                add(("ref", lo, hi), lo, hi, ())
+            for c in constructs:
+                for v in c.variants:
+                    s_lo, s_hi = _variant_span(v)
+                    add(("single", v.pos, v.ref, v.alt), s_lo - single_half, s_hi + single_half,
+                        [(v.pos, v.ref, v.alt)])
+                if len(c.variants) > 1 and not far_apart(c):
+                    add(("joint", c.construct_id), c.lo, c.hi, c.muts)
+        else:
+            for c in constructs:
+                add(("ref", c.lo, c.hi), c.lo, c.hi, ())
+                for v in c.variants:
+                    add(("single", v.pos, v.ref, v.alt, c.lo, c.hi), c.lo, c.hi,
+                        [(v.pos, v.ref, v.alt)])
+                if len(c.variants) > 1:
+                    add(("joint", c.construct_id), c.lo, c.hi, c.muts)
+
+        # Build sequences; a failing job poisons only the constructs using it.
+        keys, seqs, idxs = [], [], []
+        failed: Dict[tuple, Exception] = {}
+        for key, (lo, hi, muts) in jobs.items():
+            try:
+                seq, idx = self._make_padded_seq(ref_pre, lo, hi, muts)
+            except GenomeUnavailableError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — recorded per construct
+                failed[key] = exc
+                continue
+            keys.append(key)
+            seqs.append(seq)
+            idxs.append(idx)
+
+        logger.info("predicting %d sequences (%d ref, %d single, %d joint)", len(seqs),
+                    sum(k[0] == "ref" for k in keys), sum(k[0] == "single" for k in keys),
+                    sum(k[0] == "joint" for k in keys))
+        preds = self.predictor.predict_many(seqs) if seqs else []
+        series: Dict[tuple, Tuple[pd.Series, pd.Series]] = {}
+        for key, idx, pred in zip(keys, idxs, preds):
+            if pred.length != len(idx):
+                raise RuntimeError(
+                    f"predictor output length ({pred.length}) does not match index "
+                    f"length ({len(idx)}) — engine={self.splicing_engine!r}"
+                )
+            keep = ~pd.Index(idx).duplicated(keep="first")    # inserted bases → anchor value
+            series[key] = (pd.Series(pred.donor[keep], index=idx[keep]),
+                           pd.Series(pred.acceptor[keep], index=idx[keep]))
+
+        def get(key):
+            if key in failed:
+                raise failed[key]
+            return series[key]
+
+        out: Dict[str, Union[_ContextArrays, Exception]] = {}
+        for c in constructs:
+            try:
+                positions = np.arange(c.lo, c.hi + 1, dtype=np.int64)
+                if equivariant:
+                    cl_lo, cl_hi = next(iv for iv in ref_clusters if iv[0] <= c.lo and c.hi <= iv[1])
+                    ref_d, ref_a = get(("ref", cl_lo, cl_hi))
+                else:
+                    ref_d, ref_a = get(("ref", c.lo, c.hi))
+                ref_d = ref_d.reindex(positions).fillna(0.0).to_numpy()
+                ref_a = ref_a.reindex(positions).fillna(0.0).to_numpy()
+
+                donor = {"ref": ref_d}
+                acceptor = {"ref": ref_a}
+                for i, v in enumerate(c.variants, start=1):
+                    if equivariant:
+                        key = ("single", v.pos, v.ref, v.alt)
+                        s_lo, s_hi = jobs[key][0], jobs[key][1]
+                    else:
+                        key = ("single", v.pos, v.ref, v.alt, c.lo, c.hi)
+                        s_lo, s_hi = c.lo, c.hi
+                    m_d, m_a = get(key)
+                    inside = (positions >= s_lo) & (positions <= s_hi)
+                    # Inside the single's own window: its prediction (deleted
+                    # bases → 0, the site is gone). Outside: identical to ref.
+                    donor[f"mut{i}"] = np.where(inside, m_d.reindex(positions).fillna(0.0).to_numpy(), ref_d)
+                    acceptor[f"mut{i}"] = np.where(inside, m_a.reindex(positions).fillna(0.0).to_numpy(), ref_a)
+
+                n = len(c.variants)
+                interaction = True
+                if n == 1:
+                    donor["event"], acceptor["event"] = donor["mut1"], acceptor["mut1"]
+                elif ("joint", c.construct_id) in jobs:
+                    e_d, e_a = get(("joint", c.construct_id))
+                    donor["event"] = e_d.reindex(positions).fillna(0.0).to_numpy()
+                    acceptor["event"] = e_a.reindex(positions).fillna(0.0).to_numpy()
+                else:
+                    # No site sees two variants → the joint is exactly additive.
+                    interaction = False
+                    donor["event"] = sum(donor[f"mut{i}"] for i in range(1, n + 1)) - (n - 1) * ref_d
+                    acceptor["event"] = sum(acceptor[f"mut{i}"] for i in range(1, n + 1)) - (n - 1) * ref_a
+                out[c.construct_id] = _ContextArrays(positions, donor, acceptor, interaction)
+            except Exception as exc:  # noqa: BLE001
+                out[c.construct_id] = exc
+        return out
 
     # ------------------------------------------------------------------
     # Isoform scoring (protein library)
@@ -353,15 +533,18 @@ class OncospliceEngine:
         site_table_for_context: pd.DataFrame,
         context: str,
         max_isoforms: Optional[int],
+        mutations: Sequence[Mut] = (),
     ) -> Tuple[pd.DataFrame, float, float]:
         """Enumerate alternative isoforms via SpliceSimulator and score each.
 
-        Returns (isoforms_df, aggregate_score, max_percentile).
+        ``mutations`` are applied to every isoform's mature mRNA before
+        translation, so the variant protein carries the coding change itself
+        (missense / nonsense / frameshift) on top of the splicing change. Up
+        to 3.2.x they were not passed, so a stop-gain with no splicing effect
+        scored 0.
 
-        Requires the optional ``geney`` dependency — install with
-        ``pip install oncosplice[protein]``. The core splicing-epistasis
-        path (``analyze_pair(protein=False)``, ``scan()``, ``classify_dataframe()``)
-        does not need this.
+        Returns ``(isoforms_df, aggregate_score, max_percentile)``. Requires the
+        optional ``geney`` dependency (``pip install oncosplice[protein]``).
         """
         try:
             from ._geney_compat import SpliceSimulator
@@ -372,22 +555,26 @@ class OncospliceEngine:
                 "`protein=False` for splicing-epistasis classification only."
             ) from exc
 
-        # SpliceSimulator wants the wide multi-index format produced by
-        # geney's adjoin_splicing_outcomes. We materialize a small wide
-        # frame from our long site_table so the simulator can run.
         wide_for_ctx = self._site_table_to_legacy_wide(site_table_for_context, context)
-        # TranscriptLibrary wraps the wide frame and exposes the simulator API.
-        # We construct an empty event for the wrapper; the wide frame already
-        # carries the prediction data the simulator needs.
-        target_transcript = ref_transcript  # ref + mutations applied by SS internally? — no, SS just walks the splice graph
-        ss = SpliceSimulator(
-            wide_for_ctx,
-            target_transcript,
-            feature=context,
-            max_distance=100_000_000,
-        )
+        kwargs = dict(feature=context, max_distance=100_000_000)
+        try:
+            ss = SpliceSimulator(wide_for_ctx, ref_transcript, mutations=list(mutations), **kwargs)
+        except TypeError:   # geney < 2.3 has no `mutations=` — warn, don't hide it
+            if mutations:
+                warnings.warn(
+                    "installed geney's SpliceSimulator does not accept `mutations=`; "
+                    "variant proteins will not carry the coding change. Upgrade geney.",
+                    RuntimeWarning, stacklevel=2,
+                )
+            ss = SpliceSimulator(wide_for_ctx, ref_transcript, **kwargs)
+
         cons_vector = getattr(ref_transcript, "cons_vector", None)
         if cons_vector is None:
+            warnings.warn(
+                "reference transcript has no conservation vector; the Oncosplice "
+                "score falls back to uniform weights (an unweighted indel penalty).",
+                RuntimeWarning, stacklevel=2,
+            )
             cons_vector = np.ones(len(getattr(ref_transcript, "protein", "") or "X"))
         cons_vector = np.asarray(cons_vector, dtype=float)
 
@@ -397,16 +584,11 @@ class OncospliceEngine:
             isoforms_iter = ss.get_viable_transcripts(metadata=True)
 
         rows = []
-        score_x_prev: list[Tuple[float, float]] = []
         for n, (var_t, md) in enumerate(isoforms_iter):
             if max_isoforms is not None and n >= max_isoforms:
                 break
-            score = oncosplice_score(
-                ref_transcript.protein or "",
-                var_t.protein or "",
-                cons_vector,
-            )
-            row = {
+            score = oncosplice_score(ref_transcript.protein or "", var_t.protein or "", cons_vector)
+            rows.append({
                 "isoform_id":       md.get("isoform_id", ""),
                 "prevalence":       float(md.get("isoform_prevalence", 0.0)),
                 "splicing_changes": md.get("summary", "-"),
@@ -420,46 +602,68 @@ class OncospliceEngine:
                 "pes": md.get("pes", ""),
                 "pir": md.get("pir", ""),
                 "ne":  md.get("ne", ""),
-            }
-            rows.append(row)
-            score_x_prev.append((score.score, row["prevalence"]))
+            })
 
         df = pd.DataFrame(rows)
-        agg_score = aggregate_isoform_scores(score_x_prev)
+        agg_score = aggregate_isoform_scores(
+            list(zip(df["oncosplice_score"], df["prevalence"])) if not df.empty else []
+        )
         agg_pctl = float(df["percentile"].max()) if not df.empty else 0.0
         return df, agg_score, agg_pctl
 
     @staticmethod
     def _site_table_to_legacy_wide(site_table: pd.DataFrame, context: str) -> pd.DataFrame:
-        """Adapt our long-format site_table back to geney's wide multi-index format
-        for ``SpliceSimulator`` compatibility. Returns a DataFrame indexed by
-        position with MultiIndex columns ``(site_type, metric)``.
-        """
+        """Long site_table → geney's wide ``(site_type, metric)`` format for SpliceSimulator."""
         if site_table.empty:
             return site_table
+        sub = site_table[site_table.context.isin(["ref", context])]
         wide = (
-            site_table.assign(metric=lambda d: d.context.map(
-                lambda c: "ref_prob" if c == "ref" else f"{c}_prob"))
-            .pivot_table(
-                index=["position", "site_type", "annotated"],
-                columns="metric",
-                values="prob",
-                aggfunc="first",
-            )
+            sub.assign(metric=np.where(sub.context == "ref", "ref_prob", f"{context}_prob"))
+            .pivot_table(index=["position", "site_type", "annotated"],
+                         columns="metric", values="prob", aggfunc="first")
             .reset_index()
         )
         wide.columns.name = None
-        # Now reshape into multi-index columns expected by geney's downstream code
-        rows = []
+        parts = []
         for st in ("donor", "acceptor"):
-            sub = wide[wide.site_type == st].copy()
-            if sub.empty: continue
-            sub = sub.set_index("position")
-            sub.columns = pd.MultiIndex.from_product([[f"{st}s"], sub.columns])
-            rows.append(sub)
-        if not rows:
-            return pd.DataFrame()
-        out = pd.concat(rows, axis=1)
+            part = wide[wide.site_type == st].drop(columns="site_type").set_index("position")
+            if part.empty:
+                continue
+            part.columns = pd.MultiIndex.from_product([[f"{st}s"], part.columns])
+            parts.append(part)
+        return pd.concat(parts, axis=1) if parts else pd.DataFrame()
+
+    # ------------------------------------------------------------------
+    # Shared per-construct summary
+    # ------------------------------------------------------------------
+    def _intron_summary(self, site_table: pd.DataFrame, positions: Sequence[int],
+                        ann_d: set, ann_a: set, n: int) -> dict:
+        """Intron/exon-level PSI residuals at the smallest annotated
+        (donor, acceptor) pair bracketing all variants (NaN if none, or if its
+        ends fall outside the predicted window)."""
+        keys = ("psi_event", "psi_ref", "psi_expected", "psi_residual",
+                "psi_mean_event", "psi_mean_ref", "psi_mean_expected", "psi_mean_residual")
+        out = {"intron_donor_pos": None, "intron_acceptor_pos": None, **{k: float("nan") for k in keys}}
+        try:
+            d_pos, a_pos = auto_derive_intron(ann_d, ann_a, positions)
+        except ValueError:
+            return out
+        out["intron_donor_pos"], out["intron_acceptor_pos"] = d_pos, a_pos
+        in_window = set(site_table.position.unique())
+        if d_pos not in in_window or a_pos not in in_window:
+            return out
+        wide = site_table_wide(site_table)
+        intron = query_intron_from_table(wide, d_pos, a_pos, n_variants=n)
+        out.update({
+            "psi_event": intron.psi.get("event", float("nan")),
+            "psi_ref": intron.psi.get("ref", float("nan")),
+            "psi_expected": intron.psi_expected,
+            "psi_residual": intron.psi_residual,
+            "psi_mean_event": intron.psi_mean.get("event", float("nan")),
+            "psi_mean_ref": intron.psi_mean.get("ref", float("nan")),
+            "psi_mean_expected": intron.psi_mean_expected,
+            "psi_mean_residual": intron.psi_mean_residual,
+        })
         return out
 
     # ------------------------------------------------------------------
@@ -473,43 +677,34 @@ class OncospliceEngine:
         max_isoforms: Optional[int] = None,
         protein: bool = True,
     ) -> SingleVariantResult:
+        """Missplicing profile (+ optional protein library) for one variant."""
         v = Variant.from_id(mut_id)
-        center = v.pos
-        cl = self.predictor.context_length
-        window = max(cl, SPLICING_CONTEXT_BP)
-        ref, ref_pre = self._prepare_reference(
-            v.gene, center, transcript_id,
-            window_lo=center - window, window_hi=center + window,
-        )
+        ref, ref_pre = self._prepare_reference(v.gene, [v.pos], transcript_id)
         ann_d, ann_a = self._annotated_sets(ref)
-
-        # Predict ref + event contexts
-        ref_d,  ref_a  = self._predict_context(ref_pre, center, mutations=[])
-        ev_d,   ev_a   = self._predict_context(ref_pre, center, mutations=[(v.pos, v.ref, v.alt)])
-
-        site_table = self._assemble_site_table(
-            {"ref": (ref_d, ref_a), "event": (ev_d, ev_a)},
-            ann_d, ann_a,
-        )
+        lo, hi = self._window([v])
+        c = _Construct([v], lo, hi)
+        arr = self._predict_constructs(ref_pre, [c])[c.construct_id]
+        if isinstance(arr, Exception):
+            raise arr
+        full = _site_table_from_arrays(arr, ann_d, ann_a)
+        site_table = full[full.context.isin(["ref", "event"])].reset_index(drop=True)
 
         events = classify_missplicing(site_table, context="event", threshold=self.delta_threshold)
         missplicing = MissplicingProfile(**missplicing_to_dict(events))
 
         if protein:
             isoforms_df, agg_score, agg_pctl = self._score_isoforms(
-                ref, site_table, context="event", max_isoforms=max_isoforms,
+                ref, site_table, context="event", max_isoforms=max_isoforms, mutations=c.muts,
             )
         else:
-            isoforms_df = pd.DataFrame()
-            agg_score = 0.0
-            agg_pctl = 0.0
+            isoforms_df, agg_score, agg_pctl = pd.DataFrame(), 0.0, 0.0
 
         return SingleVariantResult(
             mut_id=v.mut_id,
             gene=v.gene,
             transcript_id=getattr(ref, "transcript_id", ""),
             splicing_engine=self.splicing_engine,
-            central_position=int(center),
+            central_position=int(v.pos),
             missplicing=missplicing,
             max_splicing_delta=max_splicing_delta(site_table, context="event"),
             isoforms=isoforms_df,
@@ -517,7 +712,7 @@ class OncospliceEngine:
             percentile=float(agg_pctl),
             site_table=site_table,
             reference_protein=getattr(ref, "protein", "") or "",
-            reference_mrna=getattr(ref.mature_mrna, "seq", "") or "",
+            reference_mrna=getattr(getattr(ref, "mature_mrna", None), "seq", "") or "",
         )
 
     # ------------------------------------------------------------------
@@ -532,46 +727,42 @@ class OncospliceEngine:
         max_isoforms: Optional[int] = None,
         protein: bool = True,
     ) -> DoubleVariantResult:
-        pair = VariantPair.from_ids(mut1_id, mut2_id)
-        m = self.analyze_multi(
-            [pair.mut1.mut_id, pair.mut2.mut_id],
-            transcript_id=transcript_id,
-            max_isoforms=max_isoforms,
-            protein=protein,
+        """Epistasis analysis of two variants (accepts two ids or one ``"a|b"``)."""
+        ids = [mut1_id, mut2_id] if mut2_id is not None else mut1_id.split("|")
+        if len(ids) != 2:
+            raise ValueError("Pass two mut_ids or one 'mut1|mut2' string.")
+        m, mut_scores, mut_isoforms = self._analyze_multi(
+            ids, transcript_id=transcript_id, max_isoforms=max_isoforms, protein=protein,
         )
-        # Repackage the multi result as a typed DoubleVariantResult.
+        v1, v2 = (Variant.from_id(x) for x in m.mut_ids)
+        s1, s2 = mut_scores if mut_scores else (0.0, 0.0)
+        event = m.oncosplice_score_event or 0.0
+        # Additive null on protein scores; the reference scores 0 by definition.
+        score_residual = (event - (s1 + s2)) if mut_scores else 0.0
         return DoubleVariantResult(
-            mut1_id=pair.mut1.mut_id,
-            mut2_id=pair.mut2.mut_id,
-            epistasis_id=pair.epistasis_id,
-            gene=pair.gene,
+            mut1_id=v1.mut_id,
+            mut2_id=v2.mut_id,
+            epistasis_id=m.construct_id,
+            gene=m.gene,
             transcript_id=m.transcript_id,
             splicing_engine=self.splicing_engine,
-            distance=pair.distance,
+            distance=abs(v2.pos - v1.pos),
             central_position=int(m.central_position),
             pair_classification=m.pair_classification,
-            score_residual=float(
-                (m.oncosplice_score_event or 0.0)
-                - ((m._mut_scores or [0.0, 0.0])[0] + (m._mut_scores or [0.0, 0.0])[1] - 0.0)
-            ) if getattr(m, "_mut_scores", None) else 0.0,
-            oncosplice_scores={
-                "ref": 0.0,
-                "mut1": (m._mut_scores or [0.0, 0.0])[0] if getattr(m, "_mut_scores", None) else 0.0,
-                "mut2": (m._mut_scores or [0.0, 0.0])[1] if getattr(m, "_mut_scores", None) else 0.0,
-                "event": m.oncosplice_score_event or 0.0,
-            },
+            score_residual=float(score_residual),
+            oncosplice_scores={"ref": 0.0, "mut1": s1, "mut2": s2, "event": event},
             oncosplice_percentiles={},
             site_residuals=m.site_residuals,
             epistasis_summary=m.epistasis_summary,
             site_table=m.site_table,
             isoforms_event=m.isoforms_event,
-            isoforms_mut1=(m._mut_isoforms or [None, None])[0] if getattr(m, "_mut_isoforms", None) else None,
-            isoforms_mut2=(m._mut_isoforms or [None, None])[1] if getattr(m, "_mut_isoforms", None) else None,
+            isoforms_mut1=mut_isoforms[0] if mut_isoforms else None,
+            isoforms_mut2=mut_isoforms[1] if mut_isoforms else None,
             reference_protein=m.reference_protein,
         )
 
     # ------------------------------------------------------------------
-    # Public: N-variant analysis (the canonical implementation)
+    # Public: N-variant analysis
     # ------------------------------------------------------------------
     def analyze_multi(
         self,
@@ -583,116 +774,60 @@ class OncospliceEngine:
     ) -> MultiVariantResult:
         """Splicing residuals + classification for an N-variant construct.
 
-        For N ≥ 2 we predict ``ref`` + each individual mutant + the joint event;
-        residuals are ``event − (sum(mut_i) − (N−1)·ref)``.
-
-        When ``protein=True`` (default) the joint event also gets a protein
-        library via SpliceSimulator; constituent-protein scores are also
-        computed so :meth:`analyze_pair` can derive ``score_residual``.
+        Variants are put in canonical order (by position), so ``mut1`` is the
+        upstream-most variant. We predict ``ref``, each single mutant and the
+        joint ``event``; residuals are ``event − (Σ mut_i − (N−1)·ref)``.
         """
+        return self._analyze_multi(mut_ids, transcript_id=transcript_id,
+                                   max_isoforms=max_isoforms, protein=protein)[0]
+
+    def _analyze_multi(self, mut_ids, *, transcript_id, max_isoforms, protein):
         if isinstance(mut_ids, str):
-            mut_ids = [m.strip() for m in mut_ids.split("|") if m.strip()]
+            mut_ids = [m for m in mut_ids.split("|") if m.strip()]
         if len(mut_ids) < 2:
             raise ValueError("analyze_multi requires at least 2 mutations.")
-        variants = [Variant.from_id(m) for m in mut_ids]
-        gene = variants[0].gene
-        if any(v.gene != gene for v in variants):
-            raise ValueError(f"All variants must share a gene; got {[v.gene for v in variants]}.")
-        canonical = [v.mut_id for v in variants]
-        construct_id = "|".join(canonical)
+        variants = _canonical_variants(mut_ids)
         n = len(variants)
-
-        center = (min(v.pos for v in variants) + max(v.pos for v in variants)) // 2
-        cl = self.predictor.context_length
-        # Shared biological half-window so ref + every mutant context align, and
-        # so variants far from the midpoint aren't cropped out (→ zero delta).
-        base_margin = max(SPLICING_CONTEXT_BP - cl, 250)
-        span_half = max(abs(v.pos - center) for v in variants)
-        min_half = span_half + base_margin
-        var_span = max(v.pos for v in variants) - min(v.pos for v in variants)
-        window = max(cl, SPLICING_CONTEXT_BP) + var_span
-        ref, ref_pre = self._prepare_reference(
-            gene, center, transcript_id,
-            window_lo=center - window, window_hi=center + window,
-        )
+        gene = variants[0].gene
+        ref, ref_pre = self._prepare_reference(gene, [v.pos for v in variants], transcript_id)
         ann_d, ann_a = self._annotated_sets(ref)
-
-        # Predictions: ref + each single + event (all on the shared window)
-        context_preds: "dict[str, tuple[pd.Series, pd.Series]]" = {}
-        context_preds["ref"] = self._predict_context(
-            ref_pre, center, mutations=[], min_analysis_half=min_half)
-        for i, v in enumerate(variants, start=1):
-            context_preds[f"mut{i}"] = self._predict_context(
-                ref_pre, center, mutations=[(v.pos, v.ref, v.alt)], min_analysis_half=min_half,
-            )
-        context_preds["event"] = self._predict_context(
-            ref_pre, center, mutations=[(v.pos, v.ref, v.alt) for v in variants],
-            min_analysis_half=min_half,
-        )
-
-        site_table = self._assemble_site_table(context_preds, ann_d, ann_a)
+        lo, hi = self._window(variants)
+        c = _Construct(variants, lo, hi)
+        arr = self._predict_constructs(ref_pre, [c])[c.construct_id]
+        if isinstance(arr, Exception):
+            raise arr
+        site_table = _site_table_from_arrays(arr, ann_d, ann_a)
         site_residuals = compute_site_residuals_multi(
             site_table, n_variants=n, threshold=self.residual_threshold,
         )
         summary = summarize_residuals(site_residuals)
+        summary["interaction_possible"] = arr.interaction_possible
+        summary.update(self._intron_summary(site_table, [v.pos for v in variants], ann_d, ann_a, n))
 
-        # Intron-level PSI residuals at the smallest annotated (donor, acceptor)
-        # pair that brackets all variants. Adds psi_residual + psi_mean_residual
-        # to the summary so the production scan path exposes the same intron-
-        # level signal that query_intron computes for case-study analyses.
-        try:
-            wide = site_table_wide(site_table)
-            ann_d_in_window = wide[(wide.site_type == "donor")    & wide.annotated].position.tolist()
-            ann_a_in_window = wide[(wide.site_type == "acceptor") & wide.annotated].position.tolist()
-            d_auto, a_auto = auto_derive_intron(
-                ann_d_in_window, ann_a_in_window, [v.pos for v in variants],
-            )
-            intron = query_intron_from_table(wide, d_auto, a_auto, n_variants=n)
-            summary["intron_donor_pos"]    = intron.donor_pos
-            summary["intron_acceptor_pos"] = intron.acceptor_pos
-            summary["psi_event"]           = intron.psi.get("event", float("nan"))
-            summary["psi_ref"]             = intron.psi.get("ref",   float("nan"))
-            summary["psi_expected"]        = intron.psi_expected
-            summary["psi_residual"]        = intron.psi_residual
-            summary["psi_mean_event"]      = intron.psi_mean.get("event", float("nan"))
-            summary["psi_mean_ref"]        = intron.psi_mean.get("ref",   float("nan"))
-            summary["psi_mean_expected"]   = intron.psi_mean_expected
-            summary["psi_mean_residual"]   = intron.psi_mean_residual
-        except (ValueError, KeyError):
-            # No annotated intron brackets the variants — leave intron fields absent.
-            summary["intron_donor_pos"]    = None
-            summary["intron_acceptor_pos"] = None
-            for k in ("psi_event", "psi_ref", "psi_expected", "psi_residual",
-                      "psi_mean_event", "psi_mean_ref", "psi_mean_expected",
-                      "psi_mean_residual"):
-                summary[k] = float("nan")
-
-        # Protein library (joint context + optional per-single)
-        isoforms_event = None
-        agg_event = None
+        isoforms_event = agg_event = None
         mut_scores: Optional[List[float]] = None
         mut_isoforms: Optional[List[pd.DataFrame]] = None
         if protein:
             isoforms_event, agg_event, _ = self._score_isoforms(
-                ref, site_table, context="event", max_isoforms=max_isoforms,
+                ref, site_table, context="event", max_isoforms=max_isoforms, mutations=c.muts,
             )
-            mut_scores = []
-            mut_isoforms = []
-            for i in range(1, n + 1):
+            mut_scores, mut_isoforms = [], []
+            for i, v in enumerate(variants, start=1):
                 df_i, agg_i, _ = self._score_isoforms(
                     ref, site_table, context=f"mut{i}", max_isoforms=max_isoforms,
+                    mutations=[(v.pos, v.ref, v.alt)],
                 )
                 mut_scores.append(float(agg_i))
                 mut_isoforms.append(df_i)
 
         result = MultiVariantResult(
-            construct_id=construct_id,
-            mut_ids=canonical,
+            construct_id=c.construct_id,
+            mut_ids=[v.mut_id for v in variants],
             gene=gene,
             transcript_id=getattr(ref, "transcript_id", ""),
             splicing_engine=self.splicing_engine,
             n_variants=n,
-            central_position=int(center),
+            central_position=int((variants[0].pos + variants[-1].pos) // 2),
             pair_classification=summary["pair_classification"],
             site_residuals=site_residuals,
             epistasis_summary=summary,
@@ -701,11 +836,7 @@ class OncospliceEngine:
             oncosplice_score_event=agg_event,
             reference_protein=getattr(ref, "protein", "") or "",
         )
-        # Stash auxiliary scores for analyze_pair's repackaging step.
-        # Use private attrs so they're not part of the public dataclass API.
-        result._mut_scores   = mut_scores       # type: ignore[attr-defined]
-        result._mut_isoforms = mut_isoforms     # type: ignore[attr-defined]
-        return result
+        return result, mut_scores, mut_isoforms
 
     # ------------------------------------------------------------------
     # Public: targeted site / intron queries
@@ -744,28 +875,104 @@ class OncospliceEngine:
 
         If ``donor_pos`` or ``acceptor_pos`` are omitted, both are auto-derived
         as the smallest annotated (donor, acceptor) pair that brackets the
-        variant positions (strand-agnostic). Pass them explicitly to query a
-        non-bracketing intron (e.g. an upstream / downstream intron whose
-        splicing is altered by the variants).
+        variant positions (strand-agnostic).
         """
         m = self.analyze_multi(mut_ids, transcript_id=transcript_id, protein=False)
         wide = site_table_wide(m.site_table)
         if donor_pos is None or acceptor_pos is None:
-            ann_d = wide[(wide.site_type == "donor")    & wide.annotated].position.tolist()
+            ann_d = wide[(wide.site_type == "donor") & wide.annotated].position.tolist()
             ann_a = wide[(wide.site_type == "acceptor") & wide.annotated].position.tolist()
-            d_auto, a_auto = auto_derive_intron(
-                ann_d, ann_a,
-                [int(s.split(":")[2]) for s in m.mut_ids],
-            )
-            if donor_pos    is None: donor_pos    = d_auto
-            if acceptor_pos is None: acceptor_pos = a_auto
-        return query_intron_from_table(
-            wide, int(donor_pos), int(acceptor_pos), n_variants=m.n_variants,
-        )
+            d_auto, a_auto = auto_derive_intron(ann_d, ann_a, [Variant.from_id(s).pos for s in m.mut_ids])
+            if donor_pos is None:
+                donor_pos = d_auto
+            if acceptor_pos is None:
+                acceptor_pos = a_auto
+        return query_intron_from_table(wide, int(donor_pos), int(acceptor_pos), n_variants=m.n_variants)
 
     # ------------------------------------------------------------------
-    # Public: batched scan (the only scan method; replaces 4 legacy ones)
+    # Public: batched scan
     # ------------------------------------------------------------------
+    SCAN_FIELDS = [
+        "construct_id", "n_variants", "pair_classification",
+        "max_abs_residual", "max_abs_residual_logit", "max_abs_event_delta",
+        "n_del_syn", "n_cryp_syn", "n_rescue", "n_cryp_rescue",
+        "max_rescue_residual", "max_cryptic_rescue_residual",
+        "max_deletion_synergy_residual", "max_cryptic_synergy_residual",
+        "interaction_possible",
+        "intron_donor_pos", "intron_acceptor_pos",
+        "psi_event", "psi_ref", "psi_expected", "psi_residual",
+        "psi_mean_event", "psi_mean_ref", "psi_mean_expected", "psi_mean_residual",
+        "transcript_id", "engine", "error",
+    ]
+    SINGLES_FIELDS = [
+        "mut_id", "gene",
+        "max_abs_delta", "max_delta_signed",
+        "max_delta_position", "max_delta_site_type",
+        "max_delta_annotated", "max_mut_prob", "max_ref_prob",
+        "n_sites_delta_0.15", "n_sites_delta_0.30",
+        "missplicing", "transcript_id", "engine", "error",
+    ]
+
+    @staticmethod
+    def _read_checkpoint(path: Optional[Path], key: str) -> pd.DataFrame:
+        if path is None or not path.exists() or path.stat().st_size == 0:
+            return pd.DataFrame()
+        try:
+            prior = pd.read_csv(path)
+        except Exception as exc:  # noqa: BLE001
+            warnings.warn(f"could not read checkpoint {path}: {exc}; starting fresh.",
+                          RuntimeWarning, stacklevel=3)
+            return pd.DataFrame()
+        if key not in prior.columns:
+            return pd.DataFrame()
+        prior[key] = prior[key].astype(str)
+        # A crashed run can leave an errored row followed by a good retry.
+        return prior.drop_duplicates(subset=key, keep="last")
+
+    def _single_summary(self, mid: str, gene: str, arr: _ContextArrays,
+                        ann_d: set, ann_a: set, transcript_id: str) -> dict:
+        """Largest single-variant change over donor and acceptor tracks."""
+        best = {"abs": 0.0, "delta": 0.0, "pos": 0, "st": "", "ann": False, "mut": 0.0, "ref": 0.0}
+        n15 = n30 = 0
+        for st, probs, ann in (("donor", arr.donor, ann_d), ("acceptor", arr.acceptor, ann_a)):
+            delta = probs["mut1"] - probs["ref"]
+            absd = np.abs(delta)
+            n15 += int((absd >= 0.15).sum())
+            n30 += int((absd >= 0.30).sum())
+            if len(absd) and absd.max() > best["abs"]:
+                i = int(absd.argmax())
+                p = int(arr.positions[i])
+                best = {"abs": float(absd[i]), "delta": float(delta[i]), "pos": p, "st": st,
+                        "ann": p in ann, "mut": float(probs["mut1"][i]), "ref": float(probs["ref"][i])}
+        return {
+            "mut_id": mid, "gene": gene,
+            "max_abs_delta": best["abs"], "max_delta_signed": best["delta"],
+            "max_delta_position": best["pos"], "max_delta_site_type": best["st"],
+            "max_delta_annotated": best["ann"], "max_mut_prob": best["mut"], "max_ref_prob": best["ref"],
+            "n_sites_delta_0.15": n15, "n_sites_delta_0.30": n30,
+            "missplicing": bool(best["abs"] >= self.delta_threshold),
+            "transcript_id": transcript_id, "engine": self.splicing_engine, "error": None,
+        }
+
+    def _summarize_construct(self, c: _Construct, arr: _ContextArrays,
+                             ann_d: set, ann_a: set, transcript_id: str) -> dict:
+        n = len(c.variants)
+        row = {"construct_id": c.construct_id, "n_variants": n,
+               "transcript_id": transcript_id, "engine": self.splicing_engine, "error": None}
+        site_table = _site_table_from_arrays(arr, ann_d, ann_a)
+        if n == 1:
+            delta = abs(float(max_splicing_delta(site_table, context="event")))
+            row.update({"pair_classification": "singleton", "max_abs_residual": delta,
+                        "max_abs_event_delta": delta, "n_del_syn": 0, "n_cryp_syn": 0,
+                        "n_rescue": 0, "n_cryp_rescue": 0})
+            return row
+        sr = compute_site_residuals_multi(site_table, n_variants=n, threshold=self.residual_threshold)
+        summary = summarize_residuals(sr)
+        row.update({k: summary[k] for k in self.SCAN_FIELDS if k in summary})
+        row["interaction_possible"] = arr.interaction_possible
+        row.update(self._intron_summary(site_table, [v.pos for v in c.variants], ann_d, ann_a, n))
+        return row
+
     def scan(
         self,
         constructs: Union[Sequence[str], Sequence[Sequence[str]]],
@@ -775,322 +982,163 @@ class OncospliceEngine:
         checkpoint_path: Optional[Union[str, Path]] = None,
         singles_checkpoint_path: Optional[Union[str, Path]] = None,
         resume: bool = True,
-        batch_size: int = 32,
+        batch_size: int = 512,
     ) -> pd.DataFrame:
-        """Fast residual-only scan over many constructs (each is a list / pipe-string of mutations).
+        """Fast residual-only scan over many constructs **of one gene**.
 
-        Strategy:
-        1. Enumerate every *unique* mutated pre-mRNA sequence (ref + singles + joints).
-        2. Run all of them through :meth:`SplicingPredictor.predict_many` —
-           predictors with batched inference (OpenSpliceAI on GPU/MPS) get a
-           ~10–50× speedup; predictors with only a per-sequence path still
-           benefit from caching across constructs.
-        3. Stitch per-construct site tables and compute residuals.
+        Each construct is a list of mutation ids or one ``"a|b|c"`` string.
+        Returns one row per *unique canonical* construct (see
+        :func:`canonical_construct_id`), keyed by ``construct_id``.
 
-        Optional ``checkpoint_path`` writes each completed row to CSV
-        immediately for resume-friendly long jobs.
+        - Predictions are planned as described in the module docstring and run
+          through :meth:`SplicingPredictor.predict_many` in groups of
+          ``batch_size`` constructs.
+        - A construct that cannot be built (unparseable id, REF mismatch,
+          overlapping variants, no spanning transcript) gets an ``error`` row
+          instead of aborting the scan.
+        - ``checkpoint_path`` appends each finished row to a CSV. With
+          ``resume=True`` rows already in it are not recomputed **and are
+          included in the returned frame**.
+        - ``singles_checkpoint_path`` writes one summary row per unique variant.
         """
-        # ---- Normalize ---------------------------------------------------
-        normalized: list[list[str]] = []
-        for c in constructs:
-            if isinstance(c, str):
-                normalized.append([m.strip() for m in c.split("|") if m.strip()])
-            else:
-                normalized.append([m.strip() for m in c])
-        if not normalized:
-            return pd.DataFrame()
+        return self._scan(constructs, transcript_id=transcript_id, progress=progress,
+                          checkpoint_path=checkpoint_path,
+                          singles_checkpoint_path=singles_checkpoint_path,
+                          resume=resume, batch_size=batch_size)
 
-        all_vs = [[Variant.from_id(m) for m in cs] for cs in normalized]
-        gene = next((vs[0].gene for vs in all_vs if vs), None)
-        if gene is None:
-            return pd.DataFrame()
-        if not all(all(v.gene == gene for v in vs) for vs in all_vs):
-            raise ValueError("All constructs must share a gene (run one scan per gene).")
-        all_positions = [v.pos for vs in all_vs for v in vs]
-        center = (min(all_positions) + max(all_positions)) // 2
-        cl = self.predictor.context_length
-        # Shared biological half-window covering every construct's mutations, so
-        # the single reference and all mutant sequences align position-for-
-        # position and no mutation far from `center` gets cropped to zero delta.
-        base_margin = max(SPLICING_CONTEXT_BP - cl, 250)
-        min_half = max(abs(p - center) for p in all_positions) + base_margin
-        window = max(cl, SPLICING_CONTEXT_BP) + (max(all_positions) - min(all_positions))
-        ref, ref_pre = self._prepare_reference(
-            gene, center, transcript_id,
-            window_lo=center - window, window_hi=center + window,
-        )
-        ann_d, ann_a = self._annotated_sets(ref)
-
-        # ---- Resume support ---------------------------------------------
+    def _scan(self, constructs, *, transcript_id=None, progress=True, checkpoint_path=None,
+              singles_checkpoint_path=None, resume=True, batch_size=512,
+              prior: Optional[pd.DataFrame] = None, prior_singles: Optional[set] = None):
         cp_path = Path(checkpoint_path) if checkpoint_path else None
-        completed: set[str] = set()
-        if cp_path is not None and cp_path.exists() and resume:
-            try:
-                prior = pd.read_csv(cp_path)
-                completed = set(prior.get("construct_id", pd.Series(dtype=str)).astype(str))
-                logger.info("resume: %d already in %s", len(completed), cp_path.name)
-            except Exception:
-                completed = set()
+        sing_path = Path(singles_checkpoint_path) if singles_checkpoint_path else None
 
-        # ---- Enumerate unique sequences ---------------------------------
-        single_keys: set[Tuple[int, str, str]] = set()
-        single_mut_id: dict[Tuple[int, str, str], str] = {}
-        joint_keys: list[Tuple[Tuple[int, str, str], ...]] = []
-        joint_idx: dict = {}
-        construct_keys: list[Optional[Tuple[Tuple[int, str, str], ...]]] = []
-        for vs in all_vs:
-            cid = "|".join(v.mut_id for v in vs)
-            if cid in completed:
-                construct_keys.append(None)
+        # ---- Parse + canonicalise; bad ids become error rows -------------
+        rows: Dict[str, dict] = {}
+        parsed: Dict[str, List[Variant]] = {}
+        for raw in constructs:
+            parts = raw.split("|") if isinstance(raw, str) else list(raw)
+            try:
+                vs = _canonical_variants(p for p in parts if str(p).strip())
+            except Exception as exc:  # noqa: BLE001
+                key = raw if isinstance(raw, str) else "|".join(map(str, raw))
+                rows[key] = {"construct_id": key, "engine": self.splicing_engine, "error": str(exc)}
                 continue
-            for v in vs:
-                key = (v.pos, v.ref, v.alt)
-                single_keys.add(key)
-                single_mut_id.setdefault(key, v.mut_id)
-            jk = tuple((v.pos, v.ref, v.alt) for v in vs)
-            construct_keys.append(jk)
-            if len(vs) >= 2 and jk not in joint_idx:
-                joint_idx[jk] = len(joint_keys)
-                joint_keys.append(jk)
-        if not single_keys and not joint_keys:
-            return pd.DataFrame()
+            parsed.setdefault("|".join(v.mut_id for v in vs), vs)
+        if not parsed:
+            return pd.DataFrame(list(rows.values()), columns=self.SCAN_FIELDS)
+        genes = {vs[0].gene for vs in parsed.values()}
+        if len(genes) > 1:
+            raise ValueError(f"scan() takes one gene per call; got {sorted(genes)}. "
+                             "Use classify_dataframe() for multi-gene inputs.")
+        gene = genes.pop()
 
-        # Build the padded sequence string for each unique context.
-        seq_index: dict = {}  # key → row index in the sequences list
-        seqs: list[str] = []
-        idxs: list[np.ndarray] = []
+        # ---- Resume ------------------------------------------------------
+        if prior is None:
+            prior = self._read_checkpoint(cp_path, "construct_id") if resume else pd.DataFrame()
+        done = set(prior["construct_id"]) if not prior.empty else set()
+        if prior_singles is None:
+            ps = self._read_checkpoint(sing_path, "mut_id") if (resume and sing_path) else pd.DataFrame()
+            prior_singles = set(ps["mut_id"]) if not ps.empty else set()
+        todo = {cid: vs for cid, vs in parsed.items() if cid not in done}
 
-        def _add(mutations: Tuple[Tuple[int, str, str], ...], key):
-            seq, idx = self._make_padded_seq(ref_pre, center, list(mutations),
-                                             min_analysis_half=min_half)
-            seq_index[key] = len(seqs)
-            seqs.append(seq); idxs.append(idx)
-
-        _add((), "_ref")
-        for sk in single_keys:
-            _add((sk,), ("single", sk))
-        for jk in joint_keys:
-            _add(jk, ("joint", jk))
-
-        # ---- Run predictor.predict_many (batched if supported) ----------
-        logger.info("scan: %d unique sequences (1 ref + %d singles + %d joints)",
-                    len(seqs), len(single_keys), len(joint_keys))
-        preds = self.predictor.predict_many(seqs)
-
-        def _series_pair(key) -> Tuple[pd.Series, pd.Series]:
-            i = seq_index[key]
-            idx = idxs[i]
-            d = pd.Series(preds[i].donor, index=idx)
-            a = pd.Series(preds[i].acceptor, index=idx)
-            return d[~d.index.duplicated(keep="first")], a[~a.index.duplicated(keep="first")]
-
-        ref_d, ref_a = _series_pair("_ref")
-
-        # ---- Per-single missplicing summary (optional) ------------------
-        # If the caller passed ``singles_checkpoint_path``, emit a one-row-per-
-        # unique-single summary alongside the pair output. Re-uses the already-
-        # computed single predictions; no extra inference cost.
-        sing_cp_path = Path(singles_checkpoint_path) if singles_checkpoint_path else None
-        if sing_cp_path is not None and single_keys:
-            SINGLES_FIELDS = [
-                "mut_id", "gene",
-                "max_abs_delta", "max_delta_signed",
-                "max_delta_position", "max_delta_site_type",
-                "max_delta_annotated", "max_mut_prob", "max_ref_prob",
-                "n_sites_delta_0.15", "n_sites_delta_0.30",
-                "missplicing", "engine", "error",
-            ]
-            # Resume: skip singles already summarised.
-            sing_done: set[str] = set()
-            if sing_cp_path.exists() and resume:
-                try:
-                    prior_s = pd.read_csv(sing_cp_path)
-                    sing_done = set(prior_s.get("mut_id", pd.Series(dtype=str)).astype(str))
-                except Exception:
-                    sing_done = set()
-
-            sing_fh = open(sing_cp_path, "a", newline="")
+        # ---- Reference ---------------------------------------------------
+        if todo:
+            all_pos = [v.pos for vs in todo.values() for v in vs]
             try:
-                writer = _csv.DictWriter(sing_fh, fieldnames=SINGLES_FIELDS, extrasaction="ignore")
-                if sing_cp_path.stat().st_size == 0:
-                    writer.writeheader()
-                for sk in single_keys:
-                    mid = single_mut_id.get(sk, f"{gene}:{sk[0]}:{sk[1]}:{sk[2]}")
-                    if mid in sing_done:
-                        continue
-                    try:
-                        m_d, m_a = _series_pair(("single", sk))
-                        # Build long arrays of (position, site_type, ref_prob, mut_prob, annotated)
-                        # across union of indices, fill-missing with 0 (matches _assemble_site_table).
-                        all_d_pos = sorted(set(ref_d.index.astype(int)) | set(m_d.index.astype(int)) | {p for p in ann_d})
-                        all_a_pos = sorted(set(ref_a.index.astype(int)) | set(m_a.index.astype(int)) | {p for p in ann_a})
-                        rows_arr = []
-                        if all_d_pos:
-                            idx = pd.Index(all_d_pos, dtype="int64")
-                            r_ = ref_d.reindex(idx, fill_value=0.0).to_numpy(dtype=float)
-                            m_ = m_d.reindex(idx, fill_value=0.0).to_numpy(dtype=float)
-                            rows_arr.append(("donor", all_d_pos, r_, m_, ann_d))
-                        if all_a_pos:
-                            idx = pd.Index(all_a_pos, dtype="int64")
-                            r_ = ref_a.reindex(idx, fill_value=0.0).to_numpy(dtype=float)
-                            m_ = m_a.reindex(idx, fill_value=0.0).to_numpy(dtype=float)
-                            rows_arr.append(("acceptor", all_a_pos, r_, m_, ann_a))
+                ref, ref_pre = self._prepare_reference(gene, all_pos, transcript_id)
+            except Exception as exc:  # noqa: BLE001 — whole-gene failure
+                for cid in todo:
+                    rows[cid] = {"construct_id": cid, "engine": self.splicing_engine, "error": str(exc)}
+                todo = {}
+        if todo:
+            tx_id = getattr(ref, "transcript_id", "")
+            ann_d, ann_a = self._annotated_sets(ref)
+            logger.info("scan %s: %d constructs (%d resumed) on %s", gene, len(todo), len(done), tx_id)
 
-                        best = {"abs": -1.0, "delta": 0.0, "pos": 0, "site_type": "",
-                                "ann": False, "mut": 0.0, "ref": 0.0}
-                        n_15 = 0; n_30 = 0
-                        for site_type, positions, r_, m_, ann_set in rows_arr:
-                            delta = m_ - r_
-                            abs_d = np.abs(delta)
-                            n_15 += int((abs_d >= 0.15).sum())
-                            n_30 += int((abs_d >= 0.30).sum())
-                            if len(abs_d) == 0:
-                                continue
-                            i_max = int(abs_d.argmax())
-                            if abs_d[i_max] > best["abs"]:
-                                best = {
-                                    "abs": float(abs_d[i_max]),
-                                    "delta": float(delta[i_max]),
-                                    "pos": int(positions[i_max]),
-                                    "site_type": site_type,
-                                    "ann": int(positions[i_max]) in ann_set,
-                                    "mut": float(m_[i_max]),
-                                    "ref": float(r_[i_max]),
-                                }
-                        writer.writerow({
-                            "mut_id":              mid,
-                            "gene":                gene,
-                            "max_abs_delta":       best["abs"] if best["abs"] >= 0 else 0.0,
-                            "max_delta_signed":    best["delta"],
-                            "max_delta_position":  best["pos"],
-                            "max_delta_site_type": best["site_type"],
-                            "max_delta_annotated": best["ann"],
-                            "max_mut_prob":        best["mut"],
-                            "max_ref_prob":        best["ref"],
-                            "n_sites_delta_0.15":  n_15,
-                            "n_sites_delta_0.30":  n_30,
-                            "missplicing":         bool(best["abs"] >= 0.25),
-                            "engine":              self.splicing_engine,
-                            "error":               None,
-                        })
-                    except Exception as exc:  # noqa: BLE001
-                        writer.writerow({"mut_id": mid, "gene": gene,
-                                         "engine": self.splicing_engine, "error": str(exc)})
-                sing_fh.flush()
-            finally:
-                sing_fh.close()
-
-        # ---- Stitch per-construct residuals -----------------------------
-        iterator = list(zip(normalized, all_vs, construct_keys))
-        if progress:
-            try:
-                from tqdm import tqdm
-                iterator = tqdm(iterator, desc=f"scan ({self.splicing_engine})")
-            except ImportError:
-                pass
-
-        out_rows: list[dict] = []
-        cp_writer = None; cp_fh = None
-        FIELDS = ["construct_id", "n_variants", "pair_classification",
-                  "max_abs_residual", "max_abs_event_delta",
-                  "n_del_syn", "n_cryp_syn", "n_rescue", "n_cryp_rescue",
-                  "max_rescue_residual", "max_cryptic_rescue_residual",
-                  "max_deletion_synergy_residual", "max_cryptic_synergy_residual",
-                  "intron_donor_pos", "intron_acceptor_pos",
-                  "psi_event", "psi_ref", "psi_residual",
-                  "psi_mean_event", "psi_mean_ref", "psi_mean_residual",
-                  "engine", "error"]
+        cp_fh = sing_fh = None
+        cp_writer = sing_writer = None
         try:
-            for mut_id_list, vs, jk in iterator:
-                if jk is None:
-                    continue
-                cid = "|".join(v.mut_id for v in vs)
-                n = len(vs)
-                try:
-                    ctx_preds = {"ref": (ref_d, ref_a)}
-                    for i, v in enumerate(vs, start=1):
-                        ctx_preds[f"mut{i}"] = _series_pair(("single", (v.pos, v.ref, v.alt)))
-                    ctx_preds["event"] = (_series_pair(("joint", jk)) if n >= 2
-                                          else _series_pair(("single", (vs[0].pos, vs[0].ref, vs[0].alt))))
-                    site_table = self._assemble_site_table(ctx_preds, ann_d, ann_a)
-                    if n >= 2:
-                        sr = compute_site_residuals_multi(
-                            site_table, n_variants=n, threshold=self.residual_threshold,
-                        )
-                        summary = summarize_residuals(sr)
-                        # Add intron-level PSI residuals (auto-derived bracketing intron)
-                        i_d_pos = i_a_pos = None
-                        psi_e = psi_r = psi_res = float("nan")
-                        psim_e = psim_r = psim_res = float("nan")
-                        try:
-                            wide = site_table_wide(site_table)
-                            ann_d_in = wide[(wide.site_type == "donor")    & wide.annotated].position.tolist()
-                            ann_a_in = wide[(wide.site_type == "acceptor") & wide.annotated].position.tolist()
-                            d_auto, a_auto = auto_derive_intron(ann_d_in, ann_a_in, [v.pos for v in vs])
-                            intron = query_intron_from_table(wide, d_auto, a_auto, n_variants=n)
-                            i_d_pos, i_a_pos = intron.donor_pos, intron.acceptor_pos
-                            psi_e   = intron.psi.get("event", float("nan"))
-                            psi_r   = intron.psi.get("ref",   float("nan"))
-                            psi_res = intron.psi_residual
-                            psim_e  = intron.psi_mean.get("event", float("nan"))
-                            psim_r  = intron.psi_mean.get("ref",   float("nan"))
-                            psim_res = intron.psi_mean_residual
-                        except (ValueError, KeyError):
-                            pass
-                        out_rows.append({
-                            "construct_id":           cid,
-                            "n_variants":             n,
-                            "pair_classification":    summary["pair_classification"],
-                            "max_abs_residual":       summary["max_abs_residual"],
-                            "max_abs_event_delta":    summary["max_abs_event_delta"],
-                            "n_del_syn":              summary["n_del_syn"],
-                            "n_cryp_syn":             summary["n_cryp_syn"],
-                            "n_rescue":               summary["n_rescue"],
-                            "n_cryp_rescue":          summary["n_cryp_rescue"],
-                            "max_rescue_residual":           summary["max_rescue_residual"],
-                            "max_cryptic_rescue_residual":   summary["max_cryptic_rescue_residual"],
-                            "max_deletion_synergy_residual": summary["max_deletion_synergy_residual"],
-                            "max_cryptic_synergy_residual":  summary["max_cryptic_synergy_residual"],
-                            "intron_donor_pos":       i_d_pos,
-                            "intron_acceptor_pos":    i_a_pos,
-                            "psi_event":              psi_e,
-                            "psi_ref":                psi_r,
-                            "psi_residual":           psi_res,
-                            "psi_mean_event":         psim_e,
-                            "psi_mean_ref":           psim_r,
-                            "psi_mean_residual":      psim_res,
-                            "engine":                 self.splicing_engine,
-                            "error":                  None,
-                        })
-                    else:
-                        delta = max_splicing_delta(site_table, context="event")
-                        out_rows.append({
-                            "construct_id":     cid,
-                            "n_variants":       1,
-                            "pair_classification": "singleton",
-                            "max_abs_residual":    abs(float(delta)),
-                            "max_abs_event_delta": abs(float(delta)),
-                            "n_del_syn": 0, "n_cryp_syn": 0,
-                            "n_rescue": 0, "n_cryp_rescue": 0,
-                            "engine":              self.splicing_engine,
-                            "error":               None,
-                        })
-                except Exception as exc:  # noqa: BLE001
-                    out_rows.append({"construct_id": cid, "engine": self.splicing_engine, "error": str(exc)})
+            if cp_path is not None and todo:
+                new = not cp_path.exists() or cp_path.stat().st_size == 0
+                cp_fh = open(cp_path, "a", newline="")
+                cp_writer = _csv.DictWriter(cp_fh, fieldnames=self.SCAN_FIELDS, extrasaction="ignore")
+                if new:
+                    cp_writer.writeheader()
+            if sing_path is not None and todo:
+                new = not sing_path.exists() or sing_path.stat().st_size == 0
+                sing_fh = open(sing_path, "a", newline="")
+                sing_writer = _csv.DictWriter(sing_fh, fieldnames=self.SINGLES_FIELDS, extrasaction="ignore")
+                if new:
+                    sing_writer.writeheader()
 
-                if cp_path is not None:
-                    if cp_writer is None:
-                        new_file = not cp_path.exists() or cp_path.stat().st_size == 0
-                        cp_fh = open(cp_path, "a", newline="")
-                        cp_writer = _csv.DictWriter(cp_fh, fieldnames=FIELDS, extrasaction="ignore")
-                        if new_file:
-                            cp_writer.writeheader()
-                    cp_writer.writerow(out_rows[-1])
+            items = list(todo.items())
+            batches = [items[i:i + batch_size] for i in range(0, len(items), max(1, batch_size))]
+            pbar = None
+            if progress and items:
+                try:
+                    from tqdm import tqdm
+                    pbar = tqdm(total=len(items), desc=f"scan {gene} ({self.splicing_engine})")
+                except ImportError:
+                    pass
+
+            singles_written = set(prior_singles)
+            for batch in batches:
+                cs = [_Construct(vs, *self._window(vs)) for _, vs in batch]
+                # Singles report reuses the single-variant predictions for free.
+                if sing_writer is not None:
+                    extra = {}
+                    for c in cs:
+                        for v in c.variants:
+                            if v.mut_id not in singles_written and v.mut_id not in extra:
+                                extra[v.mut_id] = _Construct([v], *self._window([v]))
+                    cs_all = cs + [x for k, x in extra.items() if k not in {c.construct_id for c in cs}]
+                else:
+                    cs_all = cs
+                results = self._predict_constructs(ref_pre, cs_all)
+                for c in cs:
+                    res = results[c.construct_id]
+                    if isinstance(res, Exception):
+                        row = {"construct_id": c.construct_id, "n_variants": len(c.variants),
+                               "transcript_id": tx_id, "engine": self.splicing_engine,
+                               "error": f"{type(res).__name__}: {res}"}
+                    else:
+                        try:
+                            row = self._summarize_construct(c, res, ann_d, ann_a, tx_id)
+                        except Exception as exc:  # noqa: BLE001
+                            row = {"construct_id": c.construct_id, "engine": self.splicing_engine,
+                                   "error": f"{type(exc).__name__}: {exc}"}
+                    rows[c.construct_id] = row
+                    if cp_writer is not None:
+                        cp_writer.writerow(row)
+                if sing_writer is not None:
+                    for c in cs_all:
+                        for v in c.variants:
+                            if v.mut_id in singles_written or v.mut_id not in results:
+                                continue
+                            res = results[v.mut_id]
+                            if isinstance(res, Exception):
+                                srow = {"mut_id": v.mut_id, "gene": gene, "engine": self.splicing_engine,
+                                        "error": f"{type(res).__name__}: {res}"}
+                            else:
+                                srow = self._single_summary(v.mut_id, gene, res, ann_d, ann_a, tx_id)
+                            sing_writer.writerow(srow)
+                            singles_written.add(v.mut_id)
+                    sing_fh.flush()
+                if cp_fh is not None:
                     cp_fh.flush()
+                if pbar is not None:
+                    pbar.update(len(batch))
+            if pbar is not None:
+                pbar.close()
         finally:
-            if cp_fh is not None:
-                cp_fh.close()
-        return pd.DataFrame(out_rows)
+            for fh in (cp_fh, sing_fh):
+                if fh is not None:
+                    fh.close()
+
+        out = pd.DataFrame(list(rows.values()))
+        if not prior.empty:
+            out = pd.concat([prior[prior.construct_id.isin(parsed)], out], ignore_index=True)
+        return out.reindex(columns=list(dict.fromkeys(self.SCAN_FIELDS + list(out.columns))))
 
     # ------------------------------------------------------------------
     # Convenience: apply analyze_pair to every row of a DataFrame
@@ -1108,26 +1156,30 @@ class OncospliceEngine:
         Slow per-pair path (includes Oncosplice protein scoring). Use
         :meth:`classify_dataframe` for fast bulk classification.
         """
-        iterator = df.iterrows()
+        pairs = list(zip(df[mut1_col], df[mut2_col]))
+        iterator = pairs
         if progress:
             try:
                 from tqdm import tqdm
-                iterator = tqdm(iterator, total=len(df))
+                iterator = tqdm(pairs)
             except ImportError:
                 pass
         records = []
-        for idx, row in iterator:
+        for m1, m2 in iterator:
             try:
-                r = self.analyze_pair(row[mut1_col], row[mut2_col])
-                records.append({"_idx": idx, "error": None, **r.summary()})
+                r = self.analyze_pair(m1, m2)
+                records.append({"error": None, **r.summary()})
             except Exception as exc:  # noqa: BLE001
-                logger.warning("analyze_pair failed for row %s: %s", idx, exc)
-                records.append({"_idx": idx, "error": str(exc)})
-        out = pd.DataFrame(records).set_index("_idx")
-        return df.join(out, how="left")
+                logger.warning("analyze_pair failed for %s|%s: %s", m1, m2, exc)
+                records.append({"error": str(exc)})
+        out = pd.DataFrame(records)
+        res = df.copy()
+        for col in out.columns:          # positional: robust to duplicate indexes
+            res[col] = out[col].to_numpy()
+        return res
 
     # ------------------------------------------------------------------
-    # Convenience: bulk-classify a DataFrame of epistasis IDs (fast scan path)
+    # Convenience: bulk-classify a DataFrame (fast scan path)
     # ------------------------------------------------------------------
     def classify_dataframe(
         self,
@@ -1137,102 +1189,88 @@ class OncospliceEngine:
         mut1_col: Optional[str] = None,
         mut2_col: Optional[str] = None,
         checkpoint_path: Optional[Union[str, Path]] = None,
+        singles_checkpoint_path: Optional[Union[str, Path]] = None,
         resume: bool = True,
         progress: bool = True,
-        sort_by_gene: bool = True,
+        sort_by_gene: bool = True,  # kept for API compatibility; grouping is always by gene
     ) -> pd.DataFrame:
-        """Bulk-classify a DataFrame of pair / N-variant IDs using the batched
-        :meth:`scan` path. Returns the input DataFrame with new columns:
+        """Bulk-classify a DataFrame of pair / N-variant IDs via :meth:`scan`.
 
-        - ``pair_classification``  one of
-          deletion_synergy / cryptic_synergy / rescue / cryptic_rescue /
-          non-epistatic / singleton
-        - ``max_abs_residual``      max |event − expected| across sites
-        - ``max_abs_event_delta``   max |event − ref| across sites
-        - ``n_del_syn``, ``n_cryp_syn``, ``n_rescue``, ``n_cryp_rescue``
-        - ``max_rescue_residual``, ``max_synergy_residual``
-        - ``engine``  splicing engine used
-        - ``error``   None if successful, else the exception message
+        Pass either ``epistasis_id_col`` (``"GENE:CHR:POS:REF:ALT|…"``) or both
+        ``mut1_col`` and ``mut2_col``. Returns a copy of ``df`` (same rows, same
+        order, same index — duplicates allowed) with :attr:`SCAN_FIELDS` columns
+        added. ``construct_id`` is the canonical id; rows that could not be parsed
+        carry an ``error`` and NaN results, never a silent NaN.
 
-        Pass either ``epistasis_id_col`` (single column with
-        ``"GENE:CHR:POS:REF:ALT|GENE:CHR:POS:REF:ALT"``) or both ``mut1_col``
-        and ``mut2_col``.
-
-        ``sort_by_gene=True`` (default) processes pairs grouped by gene so
-        the gene cache + reference-context predictions are reused across
-        every pair within a gene. ~10–40× speedup on multi-pair-per-gene
-        datasets (typical for TCGA).
-
-        ``checkpoint_path`` writes incremental rows so the run survives
-        crashes; on restart, ``resume=True`` skips already-completed pairs.
+        Identical constructs (in any order or case) are computed once. With a
+        ``checkpoint_path``, finished rows survive crashes and, with
+        ``resume=True``, are reloaded into the returned frame.
         """
-        # 1. Build a normalised list of (input_index, epistasis_id, gene)
         if epistasis_id_col is not None:
             ids = df[epistasis_id_col].astype(str).tolist()
         elif mut1_col is not None and mut2_col is not None:
             ids = (df[mut1_col].astype(str) + "|" + df[mut2_col].astype(str)).tolist()
         else:
-            raise ValueError(
-                "Provide either `epistasis_id_col` or both `mut1_col` and `mut2_col`."
-            )
+            raise ValueError("Provide either `epistasis_id_col` or both `mut1_col` and `mut2_col`.")
 
-        rows = []
-        for idx, eid in zip(df.index, ids):
+        keys: List[Optional[str]] = []
+        parse_err: Dict[int, str] = {}
+        by_gene: Dict[str, List[str]] = {}
+        for i, eid in enumerate(ids):
             try:
-                gene = eid.split(":", 1)[0].split("|", 1)[0]
-            except Exception:
-                gene = ""
-            rows.append({"_input_idx": idx, "construct_id": eid, "gene": gene})
-        work = pd.DataFrame(rows)
+                key = canonical_construct_id(eid)
+            except Exception as exc:  # noqa: BLE001
+                keys.append(None)
+                parse_err[i] = f"unparseable construct {eid!r}: {exc}"
+                continue
+            keys.append(key)
+            gene = key.split(":", 1)[0]
+            if key not in by_gene.setdefault(gene, []):
+                by_gene[gene].append(key)
 
-        # 2. Group by gene, run scan() per gene
-        if sort_by_gene:
-            work = work.sort_values(["gene", "construct_id"]).reset_index(drop=True)
+        cp_path = Path(checkpoint_path) if checkpoint_path else None
+        prior = self._read_checkpoint(cp_path, "construct_id") if resume else pd.DataFrame()
+        sing_path = Path(singles_checkpoint_path) if singles_checkpoint_path else None
+        ps = self._read_checkpoint(sing_path, "mut_id") if (resume and sing_path) else pd.DataFrame()
+        prior_singles = set(ps["mut_id"]) if not ps.empty else set()
 
-        per_gene_results: list[pd.DataFrame] = []
-        gene_groups = work.groupby("gene", sort=False)
-        iterator = gene_groups
+        genes = sorted(by_gene)
+        iterator = genes
         if progress:
             try:
                 from tqdm import tqdm
-                iterator = tqdm(list(gene_groups), total=gene_groups.ngroups,
-                                desc=f"classify ({self.splicing_engine})")
+                iterator = tqdm(genes, desc=f"classify ({self.splicing_engine})")
             except ImportError:
                 pass
-
-        for gene, gene_work in iterator:
-            constructs = gene_work["construct_id"].tolist()
+        results = []
+        for gene in iterator:
+            cids = by_gene[gene]
+            gprior = prior[prior.construct_id.isin(cids)] if not prior.empty else pd.DataFrame()
             try:
-                res = self.scan(
-                    constructs,
-                    progress=False,                # outer tqdm handles progress
-                    checkpoint_path=checkpoint_path,
-                    resume=resume,
-                )
-            except Exception as exc:               # whole-gene failure
-                res = pd.DataFrame([
-                    {"construct_id": c, "engine": self.splicing_engine, "error": str(exc)}
-                    for c in constructs
-                ])
-            per_gene_results.append(res)
+                res = self._scan(cids, progress=False, checkpoint_path=cp_path,
+                                 singles_checkpoint_path=sing_path, resume=resume,
+                                 prior=gprior, prior_singles=prior_singles)
+            except Exception as exc:  # noqa: BLE001 — whole-gene failure
+                res = pd.DataFrame([{"construct_id": c, "engine": self.splicing_engine,
+                                     "error": f"{type(exc).__name__}: {exc}"} for c in cids])
+            results.append(res)
 
-        scan_out = pd.concat(per_gene_results, ignore_index=True) if per_gene_results else pd.DataFrame()
+        scan_out = (pd.concat(results, ignore_index=True) if results
+                    else pd.DataFrame(columns=self.SCAN_FIELDS))
+        scan_out = scan_out.drop_duplicates(subset="construct_id", keep="last").set_index("construct_id")
+        cols = [c for c in self.SCAN_FIELDS if c != "construct_id"]
+        scan_out = scan_out.reindex(columns=cols)
 
-        # scan() can early-return an empty, column-less DataFrame (e.g. no
-        # parseable constructs, or an engine that produced no rows) WITHOUT
-        # raising — in which case it never went through the except branch above
-        # and carries no `construct_id`. Guard the merge so this surfaces as
-        # per-construct error rows instead of a KeyError / ambiguous-truth crash.
-        if "construct_id" not in scan_out.columns:
-            scan_out = pd.DataFrame({"construct_id": work["construct_id"].to_numpy()})
-            scan_out["engine"] = self.splicing_engine
-            scan_out["error"] = "scan() returned no output for these constructs"
+        looked_up = scan_out.reindex([k if k is not None else "\x00missing" for k in keys])
+        looked_up.insert(0, "construct_id", keys)
+        for i, msg in parse_err.items():
+            looked_up.iloc[i, looked_up.columns.get_loc("error")] = msg
+        looked_up["engine"] = looked_up["engine"].fillna(self.splicing_engine)
 
-        # 3. Re-join scan output back to the original DataFrame on construct_id
-        merged = work.merge(scan_out, on="construct_id", how="left")
-        merged = merged.set_index("_input_idx").reindex(df.index)
-        merged = merged.drop(columns=["construct_id", "gene"], errors="ignore")
-        return df.join(merged, how="left")
+        out = df.copy()
+        for col in looked_up.columns:      # positional assignment: duplicates-safe
+            out[col] = looked_up[col].to_numpy()
+        return out
 
     # ------------------------------------------------------------------
     def __repr__(self) -> str:

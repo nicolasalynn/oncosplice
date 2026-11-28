@@ -27,7 +27,6 @@ The test skips cleanly if either backend is missing.
 """
 from __future__ import annotations
 
-import os
 import sys
 import numpy as np
 import pytest
