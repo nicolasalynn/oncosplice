@@ -19,11 +19,13 @@ This adapter:
 """
 from __future__ import annotations
 
+import functools
 import os
+import warnings
+from pathlib import Path
 from typing import List, Optional, Sequence
 
-import numpy as np
-
+from ._common import pick_device, predict_tiled, torch_ensemble_forward
 from .base import SplicingPrediction, SplicingPredictor
 
 # Pin to the base 45k ensemble only. The upstream repo also ships task-finetuned
@@ -31,36 +33,86 @@ from .base import SplicingPrediction, SplicingPredictor
 # glob would silently average those into the general-purpose ensemble.
 _DEFAULT_GLOB = "transformer_encoder_45k_171022_*"
 
-_IN_MAP = np.asarray(
-    [[0, 0, 0, 0],
-     [1, 0, 0, 0],
-     [0, 1, 0, 0],
-     [0, 0, 1, 0],
-     [0, 0, 0, 1]],
-    dtype=np.float32,
-)
+_CL_MAX = 40000
+
+
+def _torch_load(path: Path, device: str):
+    """Prefer the safe tensor-only unpickler; fall back loudly for old pickles."""
+    import torch
+    try:
+        return torch.load(path, map_location=device, weights_only=True)
+    except Exception:  # noqa: BLE001 — older checkpoints pickle extra objects
+        warnings.warn(
+            f"Spliceformer checkpoint {path.name} could not be loaded with "
+            f"weights_only=True; falling back to full unpickling. Only do this "
+            f"for checkpoints from a source you trust.",
+            RuntimeWarning, stacklevel=3,
+        )
+        return torch.load(path, map_location=device, weights_only=False)
+
+
+@functools.lru_cache(maxsize=2)
+def _load_models(weights_dir: str, device: str, model_glob: str) -> tuple:
+    from ._vendor.spliceformer import SpliceFormer
+
+    weight_paths = sorted(Path(weights_dir).glob(model_glob))
+    models = []
+    for wp in weight_paths:
+        m = SpliceFormer(CL_max=_CL_MAX, determenistic=True).to(device)
+        state = _torch_load(wp, device)
+        # Strip "module." prefix if checkpoint came from DataParallel
+        cleaned = {k.removeprefix("module."): v for k, v in state.items()}
+        try:
+            m.load_state_dict(cleaned, strict=True)
+        except RuntimeError:
+            # Some checkpoints carry an extra policy/value head the strict load
+            # rejects. Fall back to non-strict, but surface exactly what didn't
+            # match — a mismatch in the *prediction* head means garbage output.
+            incompat = m.load_state_dict(cleaned, strict=False)
+            serious = [
+                k for k in (list(incompat.missing_keys) + list(incompat.unexpected_keys))
+                if not k.startswith("policy")
+            ]
+            if serious:
+                warnings.warn(
+                    f"Spliceformer checkpoint {wp.name}: non-strict load with "
+                    f"prediction-head key mismatches {serious[:8]}"
+                    f"{'...' if len(serious) > 8 else ''} — output may be unreliable.",
+                    RuntimeWarning, stacklevel=3,
+                )
+        m.eval()
+        models.append(m)
+    if not models:
+        raise RuntimeError(f"No Spliceformer weights matched {model_glob} in {weights_dir}")
+    return tuple(models)
 
 
 class Spliceformer(SplicingPredictor):
-    """Spliceformer 40k-context transformer ensemble."""
+    """Spliceformer 40k-context transformer ensemble.
+
+    Attention makes the output depend on the whole 45-kb input tile, not just a
+    fixed ±context window, so this model is **not translation-equivariant**:
+    the engine therefore never slices a shared reference prediction for it
+    (see :attr:`SplicingPredictor.translation_equivariant`).
+    """
 
     name = "spliceformer"
-    _CONTEXT = 20000  # CL_max=40000 → 20,000 each side
-
-    _models = None
-    _device = None
+    _CONTEXT = _CL_MAX // 2  # 20,000 bp each side
+    translation_equivariant = False
 
     def __init__(
         self,
         weights_dir: Optional[str | os.PathLike] = None,
         device: Optional[str] = None,
         model_glob: str = _DEFAULT_GLOB,
-        n_ensemble: int | None = None,   # accepted for uniform interface; single model, ignored
+        n_ensemble: int | None = None,
+        max_tiles: int = 4,
     ):
-        from pathlib import Path
         self._dir_override = Path(weights_dir) if weights_dir else None
         self._device_override = device
         self._model_glob = model_glob
+        self._n_ensemble = n_ensemble     # k → first k checkpoints of the glob
+        self._max_tiles = int(max_tiles)
 
     @property
     def context_length(self) -> int:
@@ -74,9 +126,7 @@ class Spliceformer(SplicingPredictor):
             return False
         return self._resolve_weights_dir() is not None
 
-    # ------------------------------------------------------------------
-    def _resolve_weights_dir(self):
-        from pathlib import Path
+    def _resolve_weights_dir(self) -> Path | None:
         if self._dir_override is not None and self._dir_override.exists():
             return self._dir_override
         from ..weights import resolve_dir as _resolve
@@ -85,30 +135,7 @@ class Spliceformer(SplicingPredictor):
             return Path(d)
         return None
 
-    def _pick_device(self):
-        import sys
-
-        import torch
-        if self._device_override:
-            return torch.device(self._device_override)
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if sys.platform == "darwin" and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            try:
-                torch.tensor([1.0], device="mps")
-                return torch.device("mps")
-            except Exception:
-                pass
-        return torch.device("cpu")
-
     def _ensure_loaded(self):
-        if Spliceformer._models is not None:
-            return Spliceformer._models, Spliceformer._device
-
-        import torch
-
-        from ._vendor.spliceformer import SpliceFormer
-
         weights_dir = self._resolve_weights_dir()
         if weights_dir is None and self._dir_override is None:
             from ..weights import ensure_dir
@@ -120,87 +147,20 @@ class Spliceformer(SplicingPredictor):
                 "ONCOSPLICE_WEIGHTS_DIR. Expected checkpoint files matching "
                 f"{self._model_glob!r} in the spliceformer weight directory."
             )
-
-        device = self._pick_device()
-        weight_paths = sorted(weights_dir.glob(self._model_glob))
-
-        models = []
-        for wp in weight_paths:
-            m = SpliceFormer(CL_max=2 * self._CONTEXT, determenistic=True).to(device)
-            state = torch.load(wp, map_location=device, weights_only=False)
-            # Strip "module." prefix if checkpoint came from DataParallel
-            cleaned = {k.removeprefix("module."): v for k, v in state.items()}
-            try:
-                m.load_state_dict(cleaned, strict=True)
-            except RuntimeError:
-                # Some checkpoints carry an extra policy/value head the strict
-                # load rejects. Fall back to non-strict, but surface exactly what
-                # didn't match — a mismatch in the *prediction* head (conv_final
-                # / SpliceAI backbone) means garbage output, not a benign skip.
-                incompat = m.load_state_dict(cleaned, strict=False)
-                serious = [
-                    k for k in (list(incompat.missing_keys) + list(incompat.unexpected_keys))
-                    if not k.startswith("policy")
-                ]
-                if serious:
-                    import warnings
-                    warnings.warn(
-                        f"Spliceformer checkpoint {wp.name}: non-strict load with "
-                        f"prediction-head key mismatches {serious[:8]}"
-                        f"{'...' if len(serious) > 8 else ''} — output may be unreliable.",
-                        RuntimeWarning, stacklevel=2,
-                    )
-            m.eval()
-            models.append(m)
-        if not models:
-            raise RuntimeError(f"No Spliceformer weights matched {self._model_glob} in {weights_dir}")
-        Spliceformer._models = models
-        Spliceformer._device = device
-        return models, device
-
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _one_hot(seq: str) -> np.ndarray:
-        """Encode ACGTN into (L, 4)."""
-        allowed = set("ACGT")
-        seq = "".join(c if c in allowed else "N" for c in seq.upper())
-        seq = seq.translate(str.maketrans({"A": "1", "C": "2", "G": "3", "T": "4", "N": "0"}))
-        arr = np.fromiter(map(int, seq), dtype=np.int8)
-        return _IN_MAP[arr]  # (L, 4)
+        device = pick_device(self._device_override)
+        models = _load_models(str(weights_dir), str(device), self._model_glob)
+        return models[:self._n_ensemble], device
 
     def predict_one(self, sequence: str) -> SplicingPrediction:
         return self.predict_batch([sequence])[0]
 
     def predict_batch(self, sequences: Sequence[str]) -> List[SplicingPrediction]:
+        # Tiled in 5-kb blocks with 20 kb of real flank each side — the 45-kb
+        # layout the released `transformer_encoder_45k_*` checkpoints were
+        # trained on — and batched across sequences.
         if not sequences:
             return []
-        import torch
         models, device = self._ensure_loaded()
-        cl = self._CONTEXT
-
-        results: List[SplicingPrediction] = []
-        for seq in sequences:
-            # (L, 4) → (4, L) → (1, 4, L)
-            x = self._one_hot(seq).T.astype(np.float32)
-            x = torch.from_numpy(x[None, :, :]).to(device)
-
-            accum = None
-            with torch.no_grad():
-                for m in models:
-                    # SpliceFormer.forward returns
-                    # (out, acceptor_actions, donor_actions, acc_log_probs, don_log_probs)
-                    out, *_ = m(x)        # out: (1, 3, L - CL_max)
-                    out = out.detach().cpu().numpy()
-                    accum = out if accum is None else accum + out
-            y = accum / len(models)        # (1, 3, L_out)
-
-            # The model with crop=True already drops the CL_max context on each
-            # side, so y has length len(seq) - 2*cl — matching our contract.
-            y0 = y[0]                       # (3, L_out)
-            if y0.shape[1] != len(seq) - 2 * cl:
-                raise RuntimeError(
-                    f"unexpected Spliceformer output length {y0.shape[1]} for "
-                    f"input len(seq)={len(seq)} (expected {len(seq) - 2*cl})"
-                )
-            results.append(SplicingPrediction(acceptor=y0[1, :], donor=y0[2, :]))
-        return results
+        forward = torch_ensemble_forward(models, device)
+        ys = predict_tiled(sequences, forward, cl=self._CONTEXT, max_tiles=self._max_tiles)
+        return [SplicingPrediction(acceptor=y[:, 1], donor=y[:, 2]) for y in ys]

@@ -2,75 +2,142 @@
 
 Self-contained: the network is an MIT-clean re-implementation of the published
 Pangolin architecture (see :mod:`oncosplice.engines._pangolin_arch`), and the
-trained weights are fetched into the oncosplice weight cache. No GitHub clone
-and no ``geney`` dependency are required.
+trained weights are fetched into the oncosplice weight cache.
 
-Inference reproduces the established aggregation exactly:
+What Pangolin predicts — and why this adapter changed in 3.3.0
+--------------------------------------------------------------
+Each network emits 12 channels: four tissues (heart, liver, brain, testis) ×
+(a 2-way splice softmax, then a usage sigmoid). Channel ``3t+1`` is
+P(splice site) in tissue ``t`` and channel ``3t+2`` is splice-site *usage*.
+**Pangolin does not distinguish donors from acceptors.** Up to 3.2.x this
+adapter labelled channels ``[1,4,7,10]`` "acceptor" and ``[2,5,8,11]`` "donor",
+so the "donor" track was really usage, and every acceptor showed up as a strong
+donor.
 
-- 40-model ensemble — weight files ``final.{j}.{i}.3`` for tissue/metric index
-  ``i ∈ 0..7`` and checkpoint ``j ∈ 1..5`` — averaged together.
-- The averaged output has 12 channels per position. We take, per position, the
-  max across the four tissue groups:
-    * acceptor ← channels ``[1, 4, 7, 10]``
-    * donor    ← channels ``[2, 5, 8, 11]``
+The released weights are 40 files ``final.{j}.{i}.3``: index ``i`` is the head
+the model was fine-tuned for (``i = 2t`` → P(splice) of tissue ``t``,
+``i = 2t+1`` → usage of tissue ``t``) and ``j ∈ 1..5`` are replicate
+checkpoints. Following the upstream scorer, P(splice) for tissue ``t`` is the
+mean over ``j`` of channel ``3t+1`` from the ``i = 2t`` models only (other
+models' outputs on that channel come from heads they were not trained for).
+The per-position score is the max over tissues.
 
-The network crops ``CL = 10000`` bp (5,000 per side) internally, so the output
-already corresponds to the biological centre of the padded input — matching the
-:class:`~oncosplice.engines.base.SplicingPredictor` contract.
+Site type is then assigned from the sequence (``site_types="motif"``, default):
+the score goes to the **donor** track where the base is the last exonic base
+before a ``GT``/``GC`` intron start, and to the **acceptor** track where it is the
+first exonic base after an ``AG`` intron end — the SpliceAI labelling convention
+that oncosplice's annotation sets use. ``site_types="both"`` instead copies
+P(splice) into both tracks (type-agnostic), and ``metric="usage"`` reports the
+usage heads instead of P(splice).
+
+Input sequences are transcript-oriented (seqmat reverse-complements minus-strand
+genes), so the motif check is always done on the sense strand.
 """
 from __future__ import annotations
 
+import functools
+import warnings
 from pathlib import Path
-from typing import List, Sequence
+from typing import List, Literal, Sequence
 
 import numpy as np
 
+from ._common import encode, pick_device, predict_tiled, torch_ensemble_forward
 from .base import SplicingPrediction, SplicingPredictor
 
-# Per-tissue channel selections in the averaged 12-channel output.
-_ACCEPTOR_CHANNELS = [1, 4, 7, 10]
-_DONOR_CHANNELS = [2, 5, 8, 11]
-
-# Ensemble layout of the released weights: index i, checkpoint j → final.{j}.{i}.3
-_MODEL_INDICES = range(8)
-_MODEL_CHECKPOINTS = range(1, 6)
-
-_IN_MAP = np.asarray(
-    [[0, 0, 0, 0],   # N
-     [1, 0, 0, 0],   # A
-     [0, 1, 0, 0],   # C
-     [0, 0, 1, 0],   # G
-     [0, 0, 0, 1]],  # T
-    dtype=np.float32,
-)
+N_TISSUES = 4
+_CHECKPOINTS = range(1, 6)
 
 
-def _one_hot(seq: str) -> np.ndarray:
-    """Encode ACGTN → (L, 4); unknown bases map to N (all-zero)."""
-    allowed = set("ACGT")
-    seq = "".join(c if c in allowed else "N" for c in seq.upper())
-    seq = seq.translate(str.maketrans({"A": "1", "C": "2", "G": "3", "T": "4", "N": "0"}))
-    arr = np.fromiter(map(int, seq), dtype=np.int8)
-    return _IN_MAP[arr]
+def _model_index(tissue: int, metric: str) -> int:
+    return 2 * tissue + (1 if metric == "usage" else 0)
+
+
+def _channel(tissue: int, metric: str) -> int:
+    return 3 * tissue + (2 if metric == "usage" else 1)
+
+
+@functools.lru_cache(maxsize=4)
+def _load_models(weights_dir: str, device: str, metric: str) -> tuple:
+    """Return ``((tissue, model), ...)`` for the heads of ``metric``."""
+    import torch
+
+    from ._pangolin_arch import build_pangolin_class
+
+    Pangolin_cls = build_pangolin_class()
+    out, missing = [], []
+    for t in range(N_TISSUES):
+        i = _model_index(t, metric)
+        for j in _CHECKPOINTS:
+            wp = Path(weights_dir) / f"final.{j}.{i}.3"
+            if not wp.exists():
+                missing.append(wp.name)
+                continue
+            m = Pangolin_cls().to(device)
+            m.load_state_dict(torch.load(wp, map_location=device, weights_only=True))
+            m.eval()
+            out.append((t, m))
+    if not out:
+        raise RuntimeError(f"No Pangolin weight files (final.j.i.3) found in {weights_dir}.")
+    if missing:
+        warnings.warn(
+            f"Pangolin: missing {len(missing)} weight file(s) for metric={metric!r}: "
+            f"{missing[:5]}{'...' if len(missing) > 5 else ''}; tissue averages use "
+            f"the checkpoints that exist.",
+            RuntimeWarning, stacklevel=3,
+        )
+    return tuple(out)
+
+
+def assign_site_types(seq: str, cl: int, score: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split a type-agnostic splice score into (acceptor, donor) by motif.
+
+    ``seq`` is the padded input (``cl`` context each side); ``score`` covers the
+    biological region. Position ``p`` (biological index) sits at ``cl + p`` in
+    ``seq``.
+
+    - donor:    ``seq[x+1:x+3]`` is ``GT`` or ``GC`` (last exonic base before the intron)
+    - acceptor: ``seq[x-2:x]``   is ``AG``          (first exonic base after the intron)
+    """
+    codes = encode(seq)                       # A=1 C=2 G=3 T=4
+    n = len(score)
+    x = np.arange(cl, cl + n)
+    nxt1, nxt2 = codes[x + 1], codes[x + 2]
+    prv2, prv1 = codes[x - 2], codes[x - 1]
+    is_donor = (nxt1 == 3) & ((nxt2 == 4) | (nxt2 == 2))   # G then T|C
+    is_acceptor = (prv2 == 1) & (prv1 == 3)                 # A then G
+    acceptor = np.where(is_acceptor, score, 0.0).astype(np.float32)
+    donor = np.where(is_donor, score, 0.0).astype(np.float32)
+    return acceptor, donor
 
 
 class Pangolin(SplicingPredictor):
-    """Pangolin (multi-tissue, 40-model ensemble) adapter."""
+    """Pangolin (multi-tissue) adapter. See the module docstring for semantics."""
 
     name = "pangolin"
     _CONTEXT = 5000  # network crops CL=10000 → 5,000 bp each side
 
-    # Class-level caches (the ensemble is large; load once).
-    _models = None
-    _device = None
-    _weights_dir: Path | None = None
-
-    def __init__(self, weights_dir: str | None = None, device: str | None = None,
-                 n_ensemble: int | None = None):
-        # n_ensemble accepted for a uniform engine interface but ignored:
-        # Pangolin is a single model (multi-tissue heads), not a 5-model ensemble.
+    def __init__(
+        self,
+        weights_dir: str | None = None,
+        device: str | None = None,
+        n_ensemble: int | None = None,
+        *,
+        metric: Literal["splice", "usage"] = "splice",
+        site_types: Literal["motif", "both"] = "motif",
+        max_tiles: int = 16,
+    ):
+        if metric not in ("splice", "usage"):
+            raise ValueError(f"metric must be 'splice' or 'usage', got {metric!r}")
+        if site_types not in ("motif", "both"):
+            raise ValueError(f"site_types must be 'motif' or 'both', got {site_types!r}")
         self._dir_override = Path(weights_dir) if weights_dir else None
         self._device_override = device
+        # n_ensemble=k → first k replicate checkpoints per tissue (None → all 5).
+        self._n_ensemble = n_ensemble
+        self._metric = metric
+        self._site_types = site_types
+        self._max_tiles = int(max_tiles)
 
     @property
     def context_length(self) -> int:
@@ -83,7 +150,6 @@ class Pangolin(SplicingPredictor):
             return False
         return self._resolve_weights_dir() is not None
 
-    # ------------------------------------------------------------------
     def _resolve_weights_dir(self) -> Path | None:
         if self._dir_override is not None and self._dir_override.exists():
             return self._dir_override
@@ -91,30 +157,7 @@ class Pangolin(SplicingPredictor):
         d = _resolve("pangolin")
         return Path(d) if d is not None else None
 
-    def _pick_device(self):
-        import sys
-
-        import torch
-        if self._device_override:
-            return torch.device(self._device_override)
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if sys.platform == "darwin" and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            try:
-                torch.tensor([1.0], device="mps")
-                return torch.device("mps")
-            except Exception:
-                pass
-        return torch.device("cpu")
-
     def _ensure_loaded(self):
-        if Pangolin._models is not None:
-            return Pangolin._models, Pangolin._device
-
-        import torch
-
-        from ._pangolin_arch import build_pangolin_class
-
         weights_dir = self._resolve_weights_dir()
         if weights_dir is None and self._dir_override is None:
             from ..weights import ensure_dir
@@ -125,71 +168,41 @@ class Pangolin(SplicingPredictor):
                 "the Hub. Check network / HF access, or run "
                 "`oncosplice-download-weights pangolin`."
             )
-
-        Pangolin_cls = build_pangolin_class()
-        device = self._pick_device()
-
-        models = []
-        missing = []
-        for i in _MODEL_INDICES:
-            for j in _MODEL_CHECKPOINTS:
-                wp = Path(weights_dir) / f"final.{j}.{i}.3"
-                if not wp.exists():
-                    missing.append(wp.name)
-                    continue
-                m = Pangolin_cls().to(device)
-                m.load_state_dict(torch.load(wp, map_location=device, weights_only=True))
-                m.eval()
-                models.append(m)
-        if not models:
-            raise RuntimeError(
-                f"No Pangolin weight files (final.j.i.3) found in {weights_dir}."
-            )
-        if missing:
-            # Partial ensembles change the numbers; surface it rather than hide it.
-            import warnings
-            warnings.warn(
-                f"Pangolin: loaded {len(models)} of 40 ensemble members; "
-                f"missing {len(missing)} weight file(s): {missing[:5]}"
-                f"{'...' if len(missing) > 5 else ''}",
-                RuntimeWarning, stacklevel=2,
-            )
-        Pangolin._models = models
-        Pangolin._device = device
-        Pangolin._weights_dir = Path(weights_dir)
+        device = pick_device(self._device_override)
+        models = _load_models(str(weights_dir), str(device), self._metric)
+        if self._n_ensemble is not None:
+            kept, seen = [], {}
+            for t, m in models:
+                if seen.get(t, 0) < self._n_ensemble:
+                    kept.append((t, m))
+                    seen[t] = seen.get(t, 0) + 1
+            models = tuple(kept)
         return models, device
 
-    # ------------------------------------------------------------------
+    def _tissue_scores(self, sequences: Sequence[str], models, device) -> List[np.ndarray]:
+        """Per-sequence ``(L_bio, 4)`` tissue scores for the chosen metric."""
+        per_tissue: List[List[np.ndarray]] = []
+        for t in range(N_TISSUES):
+            ms = [m for tt, m in models if tt == t]
+            ch = _channel(t, self._metric)
+            fwd = torch_ensemble_forward(ms, device, select=lambda _m, out, ch=ch: out[:, ch:ch + 1, :])
+            per_tissue.append(predict_tiled(sequences, fwd, cl=self._CONTEXT, max_tiles=self._max_tiles))
+        return [np.concatenate([per_tissue[t][k] for t in range(N_TISSUES)], axis=1)
+                for k in range(len(sequences))]
+
     def predict_one(self, sequence: str) -> SplicingPrediction:
         return self.predict_batch([sequence])[0]
 
     def predict_batch(self, sequences: Sequence[str]) -> List[SplicingPrediction]:
         if not sequences:
             return []
-        import torch
         models, device = self._ensure_loaded()
-        cl = self._CONTEXT
-
         results: List[SplicingPrediction] = []
-        for seq in sequences:
-            x = torch.from_numpy(_one_hot(seq).T[None, :, :]).to(device)  # (1, 4, L)
-            with torch.no_grad():
-                acc = None
-                for m in models:
-                    out = m(x).detach().cpu().numpy()  # (1, 12, L-2cl)
-                    acc = out if acc is None else acc + out
-            y = (acc / len(models))[0]                  # (12, L_out)
-
-            acceptor = np.max(y[_ACCEPTOR_CHANNELS, :], axis=0).astype(np.float32)
-            donor = np.max(y[_DONOR_CHANNELS, :], axis=0).astype(np.float32)
-
-            if acceptor.shape[0] == len(seq):
-                acceptor = acceptor[cl:-cl]
-                donor = donor[cl:-cl]
-            elif acceptor.shape[0] != len(seq) - 2 * cl:
-                raise RuntimeError(
-                    f"Pangolin output length {acceptor.shape[0]} matches neither "
-                    f"len(seq)={len(seq)} nor len(seq)-2*cl={len(seq) - 2 * cl}"
-                )
-            results.append(SplicingPrediction(acceptor=acceptor, donor=donor))
+        for seq, tissues in zip(sequences, self._tissue_scores(sequences, models, device)):
+            score = tissues.max(axis=1).astype(np.float32)
+            if self._site_types == "both":
+                results.append(SplicingPrediction(acceptor=score, donor=score.copy()))
+            else:
+                acc, don = assign_site_types(seq, self._CONTEXT, score)
+                results.append(SplicingPrediction(acceptor=acc, donor=don))
         return results
