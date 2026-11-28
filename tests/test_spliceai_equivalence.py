@@ -28,9 +28,9 @@ The test skips cleanly if either backend is missing.
 from __future__ import annotations
 
 import sys
+
 import numpy as np
 import pytest
-
 
 SEED = 0
 SEQ_LEN_BIOLOGICAL = 1000              # length of biological region to test

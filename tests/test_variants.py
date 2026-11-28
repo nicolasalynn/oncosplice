@@ -1,5 +1,6 @@
 """Tests for variant parsing and pair canonicalization."""
 import pytest
+
 from oncosplice.variants import Variant, VariantPair
 
 

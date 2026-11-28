@@ -14,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from oncosplice.engines.base import SplicingPredictor, SplicingPrediction
+from oncosplice.engines.base import SplicingPrediction, SplicingPredictor
 
 
 class FakePredictor(SplicingPredictor):

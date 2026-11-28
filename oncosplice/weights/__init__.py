@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 #: Hugging Face Hub repo hosting every model's weights (one sub-folder each).
 HF_REPO_ID = os.environ.get("ONCOSPLICE_HF_REPO", "nicolynnvila/oncosplice-weights")
@@ -85,9 +88,15 @@ def resolve_dir(model_name: str, upstream_fallback: Optional[Path] = None) -> Op
     candidates.append(_PKG_WEIGHTS_DIR / model_name)
     if upstream_fallback is not None:
         candidates.append(upstream_fallback)
+    expected = load_manifest().get(model_name, {}).get("min_files")
     for c in candidates:
-        if c.exists() and any(c.iterdir() if c.is_dir() else [True]):
-            return c
+        if not (c.exists() and any(c.iterdir() if c.is_dir() else [True])):
+            continue
+        # A half-finished download is not "installed": check the file count.
+        if expected and c.is_dir() and sum(1 for f in c.iterdir() if f.is_file()) < int(expected):
+            logger.warning("%s has fewer than the %s expected weight files; ignoring it", c, expected)
+            continue
+        return c
     return None
 
 
@@ -103,9 +112,9 @@ def ensure_dir(model_name: str, *, auto_download: Optional[bool] = None) -> Opti
         return d
     do_download = _auto_download_enabled() if auto_download is None else auto_download
     if do_download and model_name in load_manifest():
-        print(
-            f"[oncosplice] weights for {model_name!r} not found locally; "
-            f"downloading from {HF_REPO_ID} (set ONCOSPLICE_AUTO_DOWNLOAD=0 to disable)…"
+        logger.warning(
+            "weights for %r not found locally; downloading from %s "
+            "(set ONCOSPLICE_AUTO_DOWNLOAD=0 to disable)", model_name, HF_REPO_ID,
         )
         download_model(model_name)
         return resolve_dir(model_name)
@@ -138,6 +147,11 @@ def download_model(model_name: str, *, force: bool = False, verbose: bool = True
         ) from e
 
     repo_id = manifest[model_name].get("repo_id", HF_REPO_ID)
+    # Pin a Hub commit per model (manifest "revision") so a later upload to the
+    # repo cannot silently change everyone's predictions.
+    revision = os.environ.get("ONCOSPLICE_HF_REVISION") or manifest[model_name].get("revision")
+    if revision is None:
+        logger.warning("no pinned revision for %r in manifest.json; downloading the repo head", model_name)
     subfolder = _subfolder(model_name)
     target_root = _USER_WEIGHTS_DIR
     target_root.mkdir(parents=True, exist_ok=True)
@@ -152,6 +166,7 @@ def download_model(model_name: str, *, force: bool = False, verbose: bool = True
         allow_patterns=[f"{subfolder}/*"],
         local_dir=str(target_root),
         force_download=force,
+        revision=revision,
     )
     # If the repo sub-folder name differs from our cache name, normalise it.
     src = target_root / subfolder

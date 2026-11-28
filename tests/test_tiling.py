@@ -11,7 +11,11 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from oncosplice.engines._common import one_hot, predict_tiled, torch_ensemble_forward  # noqa: E402
+from oncosplice.engines._common import (  # noqa: E402
+    one_hot,
+    predict_tiled,
+    torch_ensemble_forward,
+)
 
 CL = 5000
 

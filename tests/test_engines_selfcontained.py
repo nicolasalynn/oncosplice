@@ -35,9 +35,9 @@ def test_vendored_spliceformer_forward_runs():
 
 def _upstream_pangolin_dir():
     try:
-        from pkg_resources import resource_filename
+        from importlib.resources import files
         from pathlib import Path
-        d = Path(resource_filename("pangolin", "models"))
+        d = Path(str(files("pangolin") / "models"))
         return d if d.exists() and any(d.glob("final.*.3")) else None
     except Exception:
         return None
@@ -47,17 +47,35 @@ def _upstream_pangolin_dir():
     _upstream_pangolin_dir() is None,
     reason="upstream pangolin package/weights not installed",
 )
-def test_pangolin_reimpl_matches_geney():
-    geney_engines = pytest.importorskip("geney.engines")
+def test_pangolin_matches_upstream_per_tissue_scoring():
+    """Ground truth is upstream Pangolin's own scoring rule, not geney's legacy
+    aggregation (which mislabelled usage as 'donor'): for tissue t, P(splice) =
+    mean over checkpoints j of channel 3t+1 from models final.j.(2t).3; the
+    per-position score is the max over tissues."""
+    import torch
+    from pangolin.model import AR, L, W
+    from pangolin.model import Pangolin as UpstreamPangolin
 
     from oncosplice.engines import get_predictor
 
     cl = 5000
     rng = np.random.default_rng(7)
     seq = "".join(rng.choice(list("ACGT"), size=2 * cl + 101))
+    d = _upstream_pangolin_dir()
 
-    pred = get_predictor("pangolin", weights_dir=str(_upstream_pangolin_dir())).predict(seq)
-    don_ref, acc_ref = geney_engines.pangolin_predict_probs(seq)
+    from oncosplice.engines._common import one_hot
+    x = torch.from_numpy(one_hot(seq).T[None].copy())
+    per_tissue = []
+    for t in range(4):
+        outs = []
+        for j in range(1, 6):
+            m = UpstreamPangolin(L, W, AR)
+            m.load_state_dict(torch.load(d / f"final.{j}.{2 * t}.3", map_location="cpu", weights_only=True))
+            m.eval()
+            with torch.no_grad():
+                outs.append(m(x)[0, 3 * t + 1].numpy())
+        per_tissue.append(np.mean(outs, axis=0))
+    expected = np.max(per_tissue, axis=0)
 
-    assert np.allclose(pred.acceptor, np.asarray(acc_ref), atol=1e-5)
-    assert np.allclose(pred.donor, np.asarray(don_ref), atol=1e-5)
+    pred = get_predictor("pangolin", weights_dir=str(d), site_types="both").predict(seq)
+    np.testing.assert_allclose(pred.acceptor, expected, atol=1e-5)

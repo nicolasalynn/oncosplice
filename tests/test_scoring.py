@@ -7,12 +7,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from oncosplice.scoring.splicing import (
-    extract_site_table, classify_missplicing, missplicing_to_dict,
-    max_splicing_delta,
-)
 from oncosplice.scoring.epistasis import (
-    compute_site_residuals, classify_pair, summarize_residuals,
+    classify_pair,
+    compute_site_residuals,
+    summarize_residuals,
+)
+from oncosplice.scoring.splicing import (
+    classify_missplicing,
+    extract_site_table,
+    max_splicing_delta,
+    missplicing_to_dict,
 )
 
 
@@ -147,7 +151,10 @@ def _random_long_table(n=400, n_variants=2, seed=0):
 
 @pytest.mark.parametrize("n_variants", [2, 3])
 def test_vectorized_classifier_matches_scalar_reference(n_variants):
-    from oncosplice.scoring.epistasis import _classify_site_full, compute_site_residuals_multi
+    from oncosplice.scoring.epistasis import (
+        _classify_site_full,
+        compute_site_residuals_multi,
+    )
     res = compute_site_residuals_multi(_random_long_table(n_variants=n_variants, seed=n_variants), n_variants)
     assert res.classification.ne("non-epistatic").any()       # the test data exercises the rules
     for row in res.itertuples():

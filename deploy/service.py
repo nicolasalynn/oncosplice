@@ -25,10 +25,8 @@ Methods:
     score_epistasis(pairs: list[dict])               → per-pair epistasis
     scan_constructs(constructs: list[list[str]])     → fast N-variant scan
 
-Known limitation:
-    Oncosplice tracks *annotated* splice sites — cryptic-site activation at
-    unannotated positions may be missed. For cryptic detection, also run the
-    SpliceAI CLI with ±50 scan (separate tool).
+Coverage: every position within ±2.5 kb of each variant is scored, so both
+annotated sites and cryptic (unannotated) site gains/losses are reported.
 """
 import time
 from pathlib import Path

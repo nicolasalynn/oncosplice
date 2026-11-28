@@ -1,39 +1,38 @@
 {
-  "_comment": "Model-weight metadata. Weights are hosted on the Hugging Face Hub repo set in oncosplice.weights.HF_REPO_ID (override with $ONCOSPLICE_HF_REPO), one sub-folder per model. `subfolder` defaults to the model name; set `repo_id` to override the repo for a single model. `license`/`attribution` document the provenance of the *trained weights* (the architecture code in oncosplice is independently MIT-licensed or vendored MIT).",
-
+  "_comment": "Model-weight metadata. Weights are hosted on the Hugging Face Hub repo set in oncosplice.weights.HF_REPO_ID (override with $ONCOSPLICE_HF_REPO), one sub-folder per model. `subfolder` defaults to the model name; set `repo_id` to override the repo for a single model. `license`/`attribution` document the provenance of the *trained weights* (the architecture code in oncosplice is independently MIT-licensed or vendored MIT). Optional keys: `revision` (Hub commit SHA to pin; recommended) and `min_files` (a folder with fewer files is treated as an incomplete download).",
   "openspliceai": {
     "description": "OpenSpliceAI (PyTorch port of SpliceAI) — 5-model ensemble, 10000nt MANE-trained weights.",
     "subfolder": "openspliceai",
     "source_paper": "https://doi.org/10.1101/2024.10.10.617692",
     "license": "see upstream OpenSpliceAI",
-    "attribution": "OpenSpliceAI (Chao et al.)"
+    "attribution": "OpenSpliceAI (Chao et al.)",
+    "min_files": 5
   },
-
   "spliceai_pytorch": {
     "description": "SpliceAI weights translated Keras→PyTorch, run in oncosplice's plain-ReLU SpliceAI architecture. Numerically equivalent to the original Keras SpliceAI.",
     "subfolder": "spliceai_pytorch",
     "source_paper": "https://doi.org/10.1016/j.cell.2018.12.015",
     "license": "see upstream SpliceAI (Illumina)",
-    "attribution": "SpliceAI weights © Jaganathan et al. 2019"
+    "attribution": "SpliceAI weights © Jaganathan et al. 2019",
+    "min_files": 5
   },
-
   "spliceai_keras": {
     "description": "SpliceAI original Keras/TF weights (Jaganathan et al. 2019) — 5-model ensemble. Reference/verification only.",
     "subfolder": "spliceai_keras",
     "source_paper": "https://doi.org/10.1016/j.cell.2018.12.015",
     "license": "see upstream SpliceAI (Illumina)",
-    "attribution": "SpliceAI weights © Jaganathan et al. 2019"
+    "attribution": "SpliceAI weights © Jaganathan et al. 2019",
+    "min_files": 5
   },
-
   "pangolin": {
     "description": "Pangolin — 40 PyTorch models (8 indices × 5 ensemble members), multi-tissue GTEx-trained. Run via oncosplice's independent (MIT) re-implementation of the Pangolin architecture.",
     "subfolder": "pangolin",
     "source_paper": "https://doi.org/10.1186/s13059-022-02664-4",
     "license": "GPL-3.0 (trained weights, © Zeng & Li 2022)",
-    "attribution": "Pangolin weights © Zeng & Li 2022, GPL-3.0. The oncosplice architecture code is an independent MIT re-implementation; weights are redistributed for non-commercial research use under their original GPL-3.0 terms.",
-    "expected_files": "final.{j}.{i}.3 for i in 0..7, j in 1..5 (40 files)"
+    "attribution": "Pangolin weights © Zeng & Li 2022, distributed under GPL-3.0. The oncosplice architecture code is an independent MIT re-implementation.",
+    "expected_files": "final.{j}.{i}.3 for i in 0..7, j in 1..5 (40 files)",
+    "min_files": 40
   },
-
   "spliceformer": {
     "description": "Spliceformer — 40k-context transformer ensemble (Jónsson et al. Comms Bio 2024). Model definition is vendored (MIT) in oncosplice.",
     "subfolder": "spliceformer",

@@ -4,13 +4,16 @@ Each block pins a bug from the 3.2.2 audit so it cannot come back.
 """
 from __future__ import annotations
 
-
 import numpy as np
 import pandas as pd
 import pytest
-
 from conftest import G0, FakeGene, FakeTranscript, LocalHashPredictor, ref_at, snv
-from oncosplice.engine import GenomeUnavailableError, RefMismatchError, canonical_construct_id
+
+from oncosplice.engine import (
+    GenomeUnavailableError,
+    RefMismatchError,
+    canonical_construct_id,
+)
 
 P = G0 + 150_000          # a position well inside the fake gene
 
