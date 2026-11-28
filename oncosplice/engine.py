@@ -132,11 +132,16 @@ class OncospliceEngine:
         delta_threshold: float = DEFAULT_DELTA_THRESHOLD,
         residual_threshold: float = DEFAULT_RESIDUAL_THRESHOLD,
         gene_cache_size: int = 32,
+        n_ensemble: Optional[int] = None,
     ):
         if isinstance(splicing_engine, SplicingPredictor):
             self.predictor: SplicingPredictor = splicing_engine
         else:
             kwargs = {"device": device} if device is not None else {}
+            # n_ensemble: None → full ensemble (default); k → first k models
+            # (SpliceAI/OpenSpliceAI only; single-model engines accept+ignore).
+            if n_ensemble is not None:
+                kwargs["n_ensemble"] = n_ensemble
             self.predictor = get_predictor(splicing_engine, **kwargs)
         self.splicing_engine = self.predictor.name
         self.organism = organism

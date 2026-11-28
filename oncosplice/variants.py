@@ -9,7 +9,6 @@ Why a wrapper:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, List, Tuple
 
 # geney is imported lazily by `to_event()` only — keeping the top-level
 # import out of variants.py means `oncosplice.engines.get_predictor()` works
@@ -124,14 +123,3 @@ class VariantPair:
 
     def __str__(self) -> str:
         return self.epistasis_id
-
-
-def parse_pair_ids(items: Iterable[str | Tuple[str, str]]) -> List[VariantPair]:
-    """Convenience: parse a list of pair ids (either '|'-joined or tuples)."""
-    out: List[VariantPair] = []
-    for item in items:
-        if isinstance(item, tuple):
-            out.append(VariantPair.from_ids(item[0], item[1]))
-        else:
-            out.append(VariantPair.from_ids(item))
-    return out

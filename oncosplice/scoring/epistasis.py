@@ -106,12 +106,8 @@ LOW_BAND                = 0.05   # "no site"
 RESIDUAL_THRESHOLD      = 0.10   # required residual magnitude (Δ vs expected)
 NEAR_WT                 = 0.20   # |event − ref| tolerance for rescue
 
-# legacy threshold names — kept as kwargs aliases for API stability only
+# legacy threshold name — kept as a kwargs alias for API stability only
 DEFAULT_RESIDUAL_THRESHOLD       = RESIDUAL_THRESHOLD
-DEFAULT_TOTAL_EFFECT_THRESHOLD   = RESIDUAL_THRESHOLD
-DEFAULT_SINGLE_EFFECT_THRESHOLD  = RESIDUAL_THRESHOLD
-DEFAULT_RESCUE_PROXIMITY         = NEAR_WT
-DEFAULT_ACTIVITY_FLOOR           = 0.0
 
 # Priority for pair-level tie-breaking when residuals match. Listing
 # synergies first is biological taste: an emergent joint effect is the more

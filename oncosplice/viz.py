@@ -42,11 +42,6 @@ _COLORS = {
     "rescue":           "#0072b2",   # blue   — one disrupts, joint restores
     "cryptic_rescue":   "#56b4e9",   # light blue — one creates cryptic, joint silences
     "non-epistatic":    "#bbbbbb",
-    # legacy aliases (so any stray plotting code that still says "synergistic"
-    # gets a sensible colour rather than KeyError)
-    "synergistic":   "#d62728",
-    "compounding":   "#cc79a7",
-    "antagonistic":  "#9467bd",
     "donor":         "#1f77b4",
     "acceptor":      "#d62728",
 }
@@ -411,50 +406,6 @@ def plot_pair_summary(
 # Case-study figure — single-pair mechanistic summary
 # ---------------------------------------------------------------------------
 
-_MECHANISTIC_INTERPRETATIONS = {
-    "deletion_synergy":
-        "Annotated splice site is preserved by each single variant on its own, "
-        "but destroyed only when both mutations co-occur. The joint effect is "
-        "an emergent loss that neither variant predicts alone.",
-    "cryptic_synergy":
-        "No annotated splice site at this position, and neither single variant "
-        "creates one. Together the two variants generate a novel cryptic site — "
-        "a discrete gain-of-function that requires both mutations.",
-    "rescue":
-        "Annotated splice site is severely disrupted by one of the two single "
-        "variants. The joint variant restores splicing close to wild-type — "
-        "one mutation cancels the splicing damage of the other.",
-    "cryptic_rescue":
-        "One single variant creates a strong cryptic splice site where none "
-        "exists in WT. The joint variant silences that cryptic — the second "
-        "mutation suppresses the splicing aberration caused by the first.",
-    "non-epistatic":
-        "No interaction detected at this site: neither single has a meaningful "
-        "effect, the joint matches the additive expectation, or the singles "
-        "are dominant enough that the joint adds nothing new.",
-    # legacy labels (kept so old notebooks still render a sensible caption)
-    "synergistic":
-        "Joint variant produces a splicing change LARGER than the sum of "
-        "individual effects (legacy label — see deletion_synergy / "
-        "cryptic_synergy in the current taxonomy).",
-    "compounding":
-        "Both variants push splicing in the same direction; together they "
-        "magnify each other (legacy label).",
-    "antagonistic":
-        "Joint variant has a SMALLER splicing effect than the additive sum of "
-        "singles (legacy label).",
-}
-
-
-def _format_mutation(mut_id: str) -> str:
-    """Compact display name: 'KRAS:12:25227344:A:T' → 'KRAS 25227344 A>T'."""
-    try:
-        gene, _chrm, pos, ref, alt = mut_id.split(":")
-        return f"{gene} {pos} {ref}>{alt}"
-    except Exception:
-        return mut_id
-
-
 def plot_pair_case_study(
     result: "DoubleVariantResult",
     *,
@@ -624,7 +575,6 @@ def _plot_case_study_bars(
 
     n_sites = len(sites)
     contexts = ["ref", "mut1", "mut2", "expected", "event"]
-    [_COLORS[c] for c in contexts]
 
     if figsize is None:
         width = max(3.5, 0.95 * max(1, n_sites) + 1.0)

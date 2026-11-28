@@ -145,9 +145,13 @@ class SpliceAIPyTorch(SplicingPredictor):
     _device = None
     _weights_dir: Path | None = None
 
-    def __init__(self, weights_dir: str | None = None, device: str | None = None):
+    def __init__(self, weights_dir: str | None = None, device: str | None = None,
+                 n_ensemble: int | None = None):
         self._dir_override = Path(weights_dir) if weights_dir else None
         self._device_override = device
+        # n_ensemble=None → full 5-model ensemble (default, most accurate).
+        # n_ensemble=k    → use the first k models (faster/cheaper, noisier).
+        self._n_ensemble = n_ensemble
 
     @property
     def context_length(self) -> int:
@@ -233,6 +237,7 @@ class SpliceAIPyTorch(SplicingPredictor):
             return []
         import torch
         models, device = self._ensure_loaded()
+        models = models[:self._n_ensemble]   # None → full ensemble; k → first k
         cl = self._CONTEXT
 
         results: List[SplicingPrediction] = []

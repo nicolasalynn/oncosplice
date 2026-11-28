@@ -55,6 +55,7 @@ class Spliceformer(SplicingPredictor):
         weights_dir: Optional[str | os.PathLike] = None,
         device: Optional[str] = None,
         model_glob: str = _DEFAULT_GLOB,
+        n_ensemble: int | None = None,   # accepted for uniform interface; single model, ignored
     ):
         from pathlib import Path
         self._dir_override = Path(weights_dir) if weights_dir else None

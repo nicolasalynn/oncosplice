@@ -65,7 +65,10 @@ class Pangolin(SplicingPredictor):
     _device = None
     _weights_dir: Path | None = None
 
-    def __init__(self, weights_dir: str | None = None, device: str | None = None):
+    def __init__(self, weights_dir: str | None = None, device: str | None = None,
+                 n_ensemble: int | None = None):
+        # n_ensemble accepted for a uniform engine interface but ignored:
+        # Pangolin is a single model (multi-tissue heads), not a 5-model ensemble.
         self._dir_override = Path(weights_dir) if weights_dir else None
         self._device_override = device
 

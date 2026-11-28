@@ -29,9 +29,12 @@ class OpenSpliceAI(SplicingPredictor):
     # cached internally by openspliceai's predict() across calls).
     _model_dir: str | None = None
 
-    def __init__(self, device: str | None = None, model_dir: str | None = None):
+    def __init__(self, device: str | None = None, model_dir: str | None = None,
+                 n_ensemble: int | None = None):
         self._device_override = device
         self._model_dir_override = model_dir
+        # n_ensemble=None → full 5-model ensemble (default); k → first k models.
+        self._n_ensemble = n_ensemble
 
     @property
     def context_length(self) -> int:
@@ -116,7 +119,7 @@ class OpenSpliceAI(SplicingPredictor):
 
         consts   = OpenSpliceAI._model_consts
         device   = OpenSpliceAI._model_device
-        models   = OpenSpliceAI._model_ensemble
+        models   = OpenSpliceAI._model_ensemble[:self._n_ensemble]  # None → all; k → first k
         sequence_length = len(sequence)
 
         # One-hot + tile (mirrors openspliceai.predict.predict)
