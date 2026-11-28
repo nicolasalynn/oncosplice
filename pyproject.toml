@@ -89,6 +89,10 @@ Changelog     = "https://github.com/nicolasalynn/oncosplice/blob/main/CHANGELOG.
 # Vendored third-party model code is kept verbatim; don't lint it.
 extend-exclude = ["oncosplice/engines/_vendor"]
 
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501", "E402", "E701", "E702", "E731", "E741", "B905", "B008"]
+
 [tool.setuptools]
 packages = [
   "oncosplice",

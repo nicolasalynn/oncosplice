@@ -34,7 +34,7 @@ jobs:
         # E501 long lines, E402 lazy imports, E701/E702 compact one-liners,
         # E731 lambdas, E741 short names in math code. B905 zip(strict=) and
         # B008 call-in-default are style choices here.
-        run: ruff check oncosplice/ tests/ --select E,F,W,I,B --ignore E501,E402,E701,E702,E731,E741,B905,B008
+        run: ruff check oncosplice/ tests/
 
       - name: Run the test suite
         # Engine weights and the TF/Keras reference are not installed in CI;

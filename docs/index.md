@@ -2,12 +2,12 @@
 
 > Given two (or more) mutations in the same gene, classify how their joint
 > effect on splicing differs from the additive prediction — and which mechanism
-> (rescue, synergy, compounding) drives it.
+> (rescue or synergy, at annotated or cryptic sites) drives it.
 
 **oncosplice** is a sequence-level pipeline for splicing-epistasis analysis of
 single-, double-, and N-variant constructs. It runs a splice-site predictor
 under each variant context, computes per-site residuals against the additive
-expectation, and applies a three-bucket mechanistic classifier.
+expectation, and applies a four-class mechanistic classifier.
 
 ## Install
 

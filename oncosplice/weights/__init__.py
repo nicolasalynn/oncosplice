@@ -229,6 +229,12 @@ def _cli(argv: Optional[List[str]] = None) -> int:
                            "spliceai_keras | pangolin | spliceformer | all). Default: all.")
     p_dl.add_argument("--force", action="store_true", help="Re-download even if present.")
     sub.add_parser("status", help="Show where each model resolves from.")
+    if argv is None:
+        argv = sys.argv[1:]
+    # Accept the short form `oncosplice-download-weights <model>` that every
+    # error message suggests, as well as `... download <model>`.
+    if argv and argv[0] not in ("download", "status") and not argv[0].startswith("-"):
+        argv = ["download", *argv]
     args = p.parse_args(argv)
 
     if args.cmd in (None, "download"):

@@ -7,7 +7,7 @@ pip install oncosplice[spliceai_pytorch]
 ```
 
 The first call downloads model weights on demand (cached under
-`~/.cache/oncosplice/`). For other engines see [Engines](engines.md).
+`~/.oncosplice/weights/`). For other engines see [Engines](engines.md).
 
 ## Single variant
 
@@ -23,7 +23,11 @@ single.plot_missplicing()
 ```
 
 `single.missplicing` lists every splice site whose probability moved by more
-than the default Δ threshold (0.20).
+than the default Δ threshold (0.25).
+
+Variant IDs are `GENE:CHROM:POS:REF:ALT` on hg38, 1-based, alleles on the + strand,
+`-` for the empty side of an indel. A REF that doesn't match the genome raises
+`RefMismatchError`.
 
 ## Pair (two-variant epistasis)
 
@@ -32,13 +36,13 @@ pair = eng.analyze_pair(
     "KRAS:12:25227343:G:T",
     "KRAS:12:25227344:A:T",
 )
-print(pair.pair_classification)   # → "rescue"
-print(pair.epistatic_sites())     # per-site syn/rescue/comp table
+print(pair.pair_classification)   # e.g. "rescue"
+print(pair.epistatic_sites())     # sites that fired a class
 pair.plot_case_study()            # bar figure
 ```
 
-The pair-level classification picks the dominant call by priority:
-**synergistic > rescue > compounding > non-epistatic** — see [Classifier](classifier.md).
+The pair label is the class of the site with the largest mechanism residual
+(rescue, cryptic rescue, deletion synergy, cryptic synergy) — see [Classifier](classifier.md).
 
 ## N-variant
 

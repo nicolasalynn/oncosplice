@@ -33,7 +33,7 @@ Given two (or more) genomic variants in the same gene, oncosplice answers:
 
 - **Single-variant impact.** For each mutation alone, how much does it perturb every splice site in the gene? `analyze_single()`.
 - **Joint behavior.** What does splicing look like when both mutations co-occur, and how does that compare to the additive prediction? `analyze_pair()` / `analyze_multi()`.
-- **Mechanism.** Is the joint effect a *synergistic* gain (joint > additive), a *rescue* (single disrupts, joint restores WT), a *compounding* sub-additive stack, or just dominance / noise? Per-site and pair-level classification.
+- **Mechanism.** Does one variant break a site that the joint restores (*rescue* / *cryptic rescue*), or does a site change only when both variants co-occur (*deletion synergy* / *cryptic synergy*)? Per-site and pair-level classification, with residuals on both the probability and the logit scale.
 - **Bulk classification.** Run the same analysis over a DataFrame of hundreds of thousands of pairs with per-gene scheduling, batched inference, and resumable checkpointing. `scan()` / `classify_dataframe()`.
 
 ## Install
@@ -62,6 +62,21 @@ on first use and are cached in `~/.oncosplice/weights/` — no manual step. Set
 `ONCOSPLICE_AUTO_DOWNLOAD=0` to require an explicit `oncosplice-download-weights`
 instead (useful offline / in CI).
 
+## Inputs and setup
+
+- **Genome.** hg38. Point `seqmat` at your reference once:
+  `seqmat.setup_genomics_data(...)` (annotations) and `seqmat.set_fasta_path(...)`.
+  If the FASTA can't be read, oncosplice raises `GenomeUnavailableError`
+  instead of silently scoring an all-N sequence.
+- **Variant IDs.** `GENE:CHROM:POS:REF:ALT`, 1-based, alleles on the **+ strand**
+  (as in a VCF), `-` for the empty side of an indel. Pairs are joined with `|`.
+- **REF must match the genome.** By default a mismatch raises `RefMismatchError`
+  (in `scan`/`classify_dataframe` it becomes that row's `error`). Pass
+  `on_ref_mismatch="warn"` or `"ignore"` to `OncospliceEngine` to relax this.
+- **Default engine** is `openspliceai`; `spliceai_pytorch` gives the original
+  Illumina SpliceAI numbers. Since 3.3.0 the alias `"spliceai"` means
+  `spliceai_pytorch` (it used to mean OpenSpliceAI).
+
 ## Highlights
 
 - **Four production engines under one interface** — SpliceAI (PyTorch port,
@@ -71,8 +86,9 @@ instead (useful offline / in CI).
   synergy / cryptic synergy, defined on probability bands with a hard
   WT-vs-annotation prerequisite that filters predictor noise.
 - **TCGA-scale runner** — `classify_dataframe()` does per-gene grouping +
-  batched inference + resumable checkpointing. ~23× faster than per-pair after
-  the 3.2.0 vectorization; 800k pairs in ~22 hours on an L40S.
+  local prediction windows + resumable checkpointing. Since 3.3.0 each variant
+  is scored in a small window around it (not the whole gene), and the reference
+  and single-variant predictions are reused across pairs exactly.
 - **Numerical parity tests** between Keras SpliceAI and the PyTorch port so
   the migration is auditable.
 - **Pure-python scoring core** (`oncosplice.scoring`) with no model
@@ -93,8 +109,8 @@ single.plot_missplicing()
 
 # Pair — what happens when both mutations co-occur?
 pair = eng.analyze_pair("KRAS:12:25227343:G:T", "KRAS:12:25227344:A:T")
-print(pair.pair_classification)               # → "rescue"
-print(pair.epistatic_sites())                 # only the syn/rescue/comp sites
+print(pair.pair_classification)               # one of the 4 classes, or "non-epistatic"
+print(pair.epistatic_sites())                 # only the sites that fired a class
 pair.plot_case_study()                        # the bar figure
 
 # N-variant (higher-order)
@@ -115,11 +131,12 @@ out = eng.classify_dataframe(
     df, epistasis_id_col="epistasis_id",
     checkpoint_path="results.csv",
 )
-# adds: pair_classification, max_abs_residual, max_abs_event_delta,
-#       n_del_syn, n_cryp_syn, n_rescue, n_cryp_rescue, engine, error
+# adds: construct_id, pair_classification, max_abs_residual, max_abs_residual_logit,
+#       max_abs_event_delta, n_del_syn, n_cryp_syn, n_rescue, n_cryp_rescue,
+#       interaction_possible, engine, error  (see docs/bulk.md)
 ```
 
-Per-gene grouping + batched `scan()` underneath — typically 10–40× faster than the per-pair path on TCGA-shaped datasets. The runner is resume-safe (re-running with the same checkpoint path skips already-done pairs) and emits both per-pair and per-single CSVs.
+Per-gene grouping + batched `scan()` underneath. Duplicate IDs, allele case and input order are handled (rows are matched on a canonical ID, not merged), the runner is resume-safe (re-running with the same checkpoint path returns finished rows and computes only the rest), and it emits both per-pair and per-single CSVs.
 
 ### Engine-only API (no geney needed)
 
@@ -168,6 +185,13 @@ non-epistatic without consulting the mutations. This is the noise filter.
 
 Anything else → **non-epistatic**.
 
+**Logit-scale residuals.** The probability-scale null `expected` can leave
+[0, 1] near saturation (ref = 0, mut1 = mut2 = 0.9 → expected = 1.8). Every
+residual frame therefore also reports `expected_logit` (additive on the
+log-odds scale) and `residual_logit = event − expected_logit`, and summaries
+report `max_abs_residual_logit`. The class rules above still use the
+probability-scale quantities.
+
 ### Numeric example
 
 ```
@@ -196,10 +220,10 @@ The full per-site breakdown is always retained in `pair.site_residuals`.
 
 | Name | Architecture | Notes |
 |---|---|---|
-| `spliceai_pytorch` (default for production) | Original SpliceAI weights (Jaganathan 2019), plain-ReLU PyTorch architecture | Numerically identical to Keras SpliceAI, ~2.5× faster, no TF dependency |
-| `openspliceai` | OpenSpliceAI PyTorch port, MANE-trained 5-model ensemble | Independent retrain; differs from Keras SpliceAI in fine numerics |
-| `pangolin` | 40-model multi-tissue PyTorch ensemble (Zeng & Li 2022) | Tissue-specific splice usage |
-| `spliceformer` | 40k-context transformer ensemble (Jónsson 2024) | Long-range context; requires the Spliceformer repo |
+| `spliceai_pytorch` (alias `spliceai`) | Original SpliceAI weights (Jaganathan 2019), plain-ReLU PyTorch architecture | Numerically identical to Keras SpliceAI, ~2.5× faster, no TF dependency |
+| `openspliceai` (default) | OpenSpliceAI PyTorch port, MANE-trained 5-model ensemble | Independent retrain; differs from Keras SpliceAI in fine numerics |
+| `pangolin` | 40-model multi-tissue PyTorch ensemble (Zeng & Li 2022) | Max over tissues of P(splice); donor/acceptor assigned by GT/AG motif (`metric="usage"` for usage heads) |
+| `spliceformer` | 40k-context transformer ensemble (Jónsson 2024) | Long-range context; model vendored (MIT), no repo needed |
 | `spliceai_keras` | Original Illumina `.h5` weights | **Reference only** — prefer `spliceai_pytorch` |
 | `ensemble:a,b,c` / `average` | Mean probabilities across N constituent engines | Cross-engine consensus |
 
@@ -213,6 +237,7 @@ oncosplice/
 ├── viz.py                # plot_case_study + supporting bar figures
 ├── engines/              # standalone splice-site predictor adapters (uniform interface)
 │   ├── base.py
+│   ├── _common.py        # shared one-hot encoding + batched SpliceAI-style tiling
 │   ├── spliceai_pytorch.py
 │   ├── openspliceai.py
 │   ├── pangolin.py
@@ -221,7 +246,7 @@ oncosplice/
 │   └── ensemble.py
 ├── scoring/              # pure-Python scoring primitives
 │   ├── splicing.py
-│   ├── epistasis.py      # the 3-bucket classifier + vectorized residual computation
+│   ├── epistasis.py      # the 4-class classifier + vectorized residual computation
 │   ├── oncosplice.py     # protein-divergence Oncosplice score
 │   └── fingerprint.py    # splicing-outcome hashing
 └── weights/              # weight-resolution + downloader CLI
@@ -232,7 +257,7 @@ oncosplice/
 See `examples/`:
 
 - `KRAS_rescue.ipynb` — a canonical KRAS donor disrupted by mut1 alone, restored by the joint event. The mechanism the classifier surfaces as **rescue**.
-- `CREBBP_synergistic.ipynb` — the joint event activates one cryptic acceptor (synergy) while rescuing another from each single's activation (rescue). The classifier reports the dominant **synergistic** call with the rescue site preserved in the per-site table.
+- `CREBBP_synergistic.ipynb` — the joint event activates a cryptic acceptor that neither single creates (**cryptic synergy**), while other sites in the per-site table show rescue behaviour. _(Notebook outputs predate 3.3.0; re-run them.)_
 
 ## Testing
 
