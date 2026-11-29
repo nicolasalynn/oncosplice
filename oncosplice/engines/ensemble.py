@@ -32,6 +32,10 @@ class EnsemblePredictor(SplicingPredictor):
     def context_length(self) -> int:
         return self._cl
 
+    @property
+    def translation_equivariant(self) -> bool:  # type: ignore[override]
+        return all(p.translation_equivariant for p in self._predictors)
+
     def is_available(self) -> bool:
         return all(p.is_available() for p in self._predictors)
 

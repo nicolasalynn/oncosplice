@@ -49,6 +49,14 @@ class SplicingPredictor(ABC):
     #: Short identifier for the engine (used by the factory + logging).
     name: str = "base"
 
+    #: True when the output at a position depends only on the input within
+    #: ±``context_length`` bp of it (true for dilated-CNNs: SpliceAI, OpenSpliceAI,
+    #: Pangolin). The engine then predicts a shared reference once and slices it,
+    #: reuses single-variant predictions across constructs, and skips joint
+    #: predictions for variants too far apart to interact. Set False for models
+    #: with global context (attention, e.g. Spliceformer).
+    translation_equivariant: bool = True
+
     @property
     @abstractmethod
     def context_length(self) -> int:

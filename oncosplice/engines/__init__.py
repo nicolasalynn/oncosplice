@@ -6,14 +6,17 @@ resolves user-friendly engine names to a concrete instance.
 
 Production engines (recommended for inference):
 
-- ``"openspliceai"`` (alias ``"spliceai"``) — OpenSpliceAI MANE PyTorch
-  ensemble. **Default.**
-- ``"spliceai_pytorch"`` (alias ``"spliceai_pt"`` / ``"spliceai_translated"``)
-  — original Jaganathan-2019 SpliceAI weights translated to PyTorch (plain
-  ReLU). Numerically identical to running the original Keras model
+- ``"openspliceai"`` (aliases ``"osai"``, ``"open_spliceai"``) — OpenSpliceAI
+  MANE PyTorch ensemble. **Default engine of** :class:`OncospliceEngine`.
+- ``"spliceai_pytorch"`` (aliases ``"spliceai"``, ``"spliceai_pt"``,
+  ``"spliceai_translated"``) — the original Jaganathan-2019 SpliceAI weights
+  translated to PyTorch (plain ReLU). Since 3.3.0 the bare name ``"spliceai"``
+  means *this* model (it used to silently select OpenSpliceAI). Numerically identical to running the original Keras model
   (verified rho=1.000 across 100 test pairs); ~2.5× faster than the Keras
   path; GPU-friendly.
-- ``"pangolin"`` — multi-tissue Pangolin ensemble.
+- ``"pangolin"`` — multi-tissue Pangolin ensemble. Pangolin itself is
+  donor/acceptor-agnostic; the adapter assigns site type by GT/AG motif
+  (see :mod:`oncosplice.engines.pangolin`).
 - ``"spliceformer"`` — Spliceformer 40k-context transformer (experimental;
   see :mod:`oncosplice.engines.spliceformer`).
 - ``"ensemble:a,b,c"`` — average the listed predictors. Aliases work too,
@@ -61,12 +64,12 @@ _REGISTRY: Dict[str, Callable[[], SplicingPredictor]] = {
 
 # User-facing aliases (also case-insensitive). Resolved first to a canonical key.
 _ALIASES: Dict[str, str] = {
-    "spliceai":           "openspliceai",      # default — MANE PyTorch
+    "spliceai":           "spliceai_pytorch",  # the Illumina SpliceAI weights (3.3.0+)
     "spliceai_original":  "spliceai_keras",    # legacy name
     "spliceai_tf":        "spliceai_keras",
     "spliceai_pt":        "spliceai_pytorch",
     "spliceai_translated":"spliceai_pytorch",
-    "sai":                "openspliceai",
+    "sai":                "spliceai_pytorch",
     "open_spliceai":      "openspliceai",
     "osai":               "openspliceai",
     "pan":                "pangolin",

@@ -7,12 +7,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from oncosplice.scoring.splicing import (
-    extract_site_table, classify_missplicing, missplicing_to_dict,
-    max_splicing_delta, MissplicingEvent,
-)
 from oncosplice.scoring.epistasis import (
-    compute_site_residuals, classify_pair, summarize_residuals,
+    classify_pair,
+    compute_site_residuals,
+    summarize_residuals,
+)
+from oncosplice.scoring.splicing import (
+    classify_missplicing,
+    extract_site_table,
+    max_splicing_delta,
+    missplicing_to_dict,
 )
 
 
@@ -127,3 +131,62 @@ def test_missplicing_to_dict_round_trip():
     assert set(bucketed.keys()) == expected_keys
     n_total = sum(len(v) for v in bucketed.values())
     assert n_total == len(events)
+
+
+# ── 3.3.0 additions ──────────────────────────────────────────────────────────
+
+def _random_long_table(n=400, n_variants=2, seed=0):
+    rng = np.random.default_rng(seed)
+    ctxs = ["ref"] + [f"mut{i}" for i in range(1, n_variants + 1)] + ["event"]
+    rows = []
+    for st in ("donor", "acceptor"):
+        ann = rng.random(n) < 0.3
+        base = np.where(ann, rng.uniform(0.4, 1.0, n), rng.uniform(0, 0.08, n))
+        for c in ctxs:
+            p = base if c == "ref" else np.clip(base + rng.normal(0, 0.35, n) * (rng.random(n) < 0.4), 0, 1)
+            rows.append(pd.DataFrame({"position": np.arange(n), "site_type": st,
+                                      "context": c, "prob": p, "annotated": ann}))
+    return pd.concat(rows, ignore_index=True)
+
+
+@pytest.mark.parametrize("n_variants", [2, 3])
+def test_vectorized_classifier_matches_scalar_reference(n_variants):
+    from oncosplice.scoring.epistasis import (
+        _classify_site_full,
+        compute_site_residuals_multi,
+    )
+    res = compute_site_residuals_multi(_random_long_table(n_variants=n_variants, seed=n_variants), n_variants)
+    assert res.classification.ne("non-epistatic").any()       # the test data exercises the rules
+    for row in res.itertuples():
+        muts = [getattr(row, f"mut{i}") for i in range(1, n_variants + 1)]
+        assert _classify_site_full(row.ref, muts, row.event, row.annotated)[0] == row.classification
+
+
+def test_logit_residual_is_bounded_where_probability_residual_saturates():
+    from oncosplice.scoring.epistasis import compute_site_residuals_multi
+    long = pd.DataFrame({
+        "position": [1] * 4, "site_type": ["donor"] * 4,
+        "context": ["ref", "mut1", "mut2", "event"],
+        "prob": [0.0, 0.9, 0.9, 0.95], "annotated": [False] * 4,
+    })
+    r = compute_site_residuals_multi(long, 2).iloc[0]
+    assert r.expected == pytest.approx(1.8)            # probability-scale null leaves [0, 1]
+    assert 0 < r.expected_logit <= 1
+    assert abs(r.residual_logit) < abs(r.residual)
+
+
+def test_legacy_kwargs_warn_and_unknown_kwargs_raise():
+    long = _random_long_table(n=20)
+    with pytest.warns(DeprecationWarning):
+        compute_site_residuals(long, total_effect_threshold=0.3)
+    with pytest.raises(TypeError):
+        compute_site_residuals(long, not_a_param=1)
+
+
+def test_classify_pair_tie_break_prefers_synergy():
+    df = pd.DataFrame({
+        "classification": ["rescue", "deletion_synergy"],
+        "rescue_residual": [0.4, 0.0], "deletion_synergy_residual": [0.0, 0.4],
+        "cryptic_rescue_residual": [0.0, 0.0], "cryptic_synergy_residual": [0.0, 0.0],
+    })
+    assert classify_pair(df) == "deletion_synergy"

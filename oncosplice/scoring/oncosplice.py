@@ -11,8 +11,9 @@ Implements the published algorithm:
 - final score = max of the resulting vector; percentile rank of that max
   within the smoothed conservation distribution.
 
-This is a thin reorganization of ``geney.oncosplice.Oncosplice`` so that the
-oncosplice package is self-contained and readable.  The math is identical.
+The computation itself is delegated to ``geney.oncosplice.Oncosplice``
+(install ``oncosplice[protein]``); this module gives it a typed, documented
+interface.
 """
 from __future__ import annotations
 
@@ -91,10 +92,10 @@ def oncosplice_score(
 
 
 def aggregate_isoform_scores(scores_with_prevalence: list[Tuple[float, float]]) -> float:
-    """Weakest-link aggregate across isoforms of one transcript.
+    """Prevalence-weighted mean of per-isoform scores within one transcript.
 
-    The published rule is *weakest-link*: take the prevalence-weighted mean of
-    the per-isoform scores within a transcript.  Across multiple transcripts
+    Within a transcript we take the prevalence-weighted mean of the per-isoform
+    scores (the expected damage over the predicted isoform mix).  Across multiple transcripts
     of a gene, take the maximum.  This function performs the within-transcript
     aggregation; cross-transcript aggregation is a simple ``max`` at the
     caller.

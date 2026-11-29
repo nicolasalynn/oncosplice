@@ -21,57 +21,60 @@ out = eng.classify_dataframe(
 
 | Column | Meaning |
 |---|---|
-| `pair_classification` | `synergistic` / `rescue` / `compounding` / `non-epistatic` |
-| `max_abs_residual` | Maximum \|residual\| over splice sites |
-| `max_abs_event_delta` | Maximum \|de\| over splice sites |
-| `n_syn`, `n_rescue`, `n_compound` | Per-site counts |
-| `engine` | Engine identifier used for this row |
+| `construct_id` | Canonical ID (variants sorted, alleles upper-cased) used to match rows |
+| `pair_classification` | `rescue` / `cryptic_rescue` / `deletion_synergy` / `cryptic_synergy` / `non-epistatic` |
+| `max_abs_residual` | Max \|event − expected\| over sites (probability scale) |
+| `max_abs_residual_logit` | Same on the logit scale (robust to saturation) |
+| `max_abs_event_delta` | Max \|event − ref\| over sites |
+| `n_del_syn`, `n_cryp_syn`, `n_rescue`, `n_cryp_rescue` | Per-class site counts |
+| `max_*_residual` | Largest mechanism residual per class |
+| `interaction_possible` | `False` when the variants are further apart than the model's receptive field, so the joint is exactly additive and was not re-predicted |
+| `intron_*`, `psi_*` | Intron-level summary around the variants |
+| `transcript_id`, `engine` | Provenance |
 | `error` | Error string, or empty on success |
+
+Duplicate IDs, input order, allele case and a non-default index are all
+handled: results are assigned back by position via the canonical ID, never by
+a merge. Unparseable IDs get an `error` instead of crashing the run.
 
 The optional per-single CSV adds one row per unique mutation with
 `max_abs_delta`, `max_delta_position`, `max_delta_site_type`,
-`max_delta_annotated`, the missplicing flag, and counts at multiple Δ
-thresholds.
+`max_delta_annotated`, the missplicing flag (at the engine's
+`delta_threshold`), and counts at Δ 0.15 / 0.30.
 
 ## How the runner is fast
 
-`classify_dataframe()` calls `scan()` per gene under the hood:
+`classify_dataframe()` calls `scan()` once per gene:
 
-1. **Group by gene.** All pairs in the same gene share a sequence context, so
-   single-variant predictions can be cached and reused across pairs.
-2. **Batch inference.** Within a gene, all required (ref / mut1 / mut2 /
-   event) contexts are stacked into a single batch — the GPU sees one big
-   forward pass instead of one per pair.
-3. **Vectorized site assembly.** `_assemble_site_table` and
-   `compute_site_residuals_multi` use NumPy boolean masks + `DataFrame.melt`
-   rather than `iterrows`. **~23× faster** after the 3.2.0 vectorization.
+1. **Local windows.** Each variant is predicted in a window of ±max(margin,
+   context) around it, not across the whole gene, so cost scales with the
+   number of variants, not gene length.
+2. **Exact sharing.** For the convolutional engines (SpliceAI family,
+   Pangolin) the output at a base depends only on the ±context bp around it.
+   The reference is predicted once per gene and sliced; single-variant
+   predictions are reused across every pair they appear in; pairs further
+   apart than twice the context skip the joint prediction entirely because
+   it equals the sum of the singles. Tests check this against naive
+   per-construct prediction to the last bit. Spliceformer (attention) opts
+   out and is predicted per construct.
+3. **Batched inference.** All windows are tiled and stacked across
+   constructs into one batch per forward call.
 4. **Resumable checkpointing.** Re-running with the same `checkpoint_path`
-   skips already-done pairs and appends new results.
-
-## Realistic numbers
-
-On a single L40S GPU:
-
-| Dataset | Pairs | Wall time |
-|---|---|---|
-| 800k TCGA pairs (`spliceai_pytorch`) | 800,000 | ~22 hours |
-| 50k targeted pairs (`spliceai_pytorch`) | 50,000 | ~85 minutes |
-| 800k pairs *pre-3.2.0* (per-`iterrows` site assembly) | 800,000 | ~8 days |
-
-Engine choice dominates wall time. `pangolin` (40-model ensemble) is ~10×
-slower than `spliceai_pytorch`; `spliceformer` (40k context) is similar to
-`pangolin` due to long-context attention.
+   returns the finished rows and computes only the missing ones.
 
 ## Failure handling
 
 A failure on one pair never aborts the run — the row gets an `error` string
 and the runner continues. Common modes:
 
-- **Out-of-gene variant** (mutation position outside the gene's annotated
-  span) — recovered in 3.2.0 by walking *all* transcripts of the gene
-  (`_select_transcript` overload), but still emitted as an error if no
-  transcript covers the position.
+- **Out-of-gene variant** — the transcript spanning the most variants is
+  chosen (with a warning if it isn't the preferred one); a variant outside the
+  prediction window raises rather than being silently skipped.
 - **Engine load failure** — typically a missing weight file. Run
-  `oncosplice-download-weights --engine <name>` first.
-- **Reference-allele mismatch** — the variant's REF doesn't match the
-  reference sequence at that position. Logged with the expected base.
+  `oncosplice-download-weights <name>` first.
+- **Reference-allele mismatch** — the variant's REF doesn't match the genome.
+  The row's `error` names the expected base (`on_ref_mismatch="warn"` to
+  score anyway).
+- **Genome unavailable** — the FASTA couldn't be read and the sequence came
+  back mostly N. Raised as `GenomeUnavailableError`.
+- **Gene-level failures** affect only that gene's rows.

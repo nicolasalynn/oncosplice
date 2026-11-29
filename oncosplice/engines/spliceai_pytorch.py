@@ -16,11 +16,14 @@ resolved via the central weight resolver: ``$ONCOSPLICE_WEIGHTS_DIR`` override �
 """
 from __future__ import annotations
 
+import functools
+import warnings
 from pathlib import Path
 from typing import List, Sequence
 
 import numpy as np
 
+from ._common import pick_device, predict_tiled, torch_ensemble_forward
 from .base import SplicingPrediction, SplicingPredictor
 
 # ----------------------------------------------------------------------------
@@ -101,34 +104,38 @@ def _build_model_class():
 
 
 # ----------------------------------------------------------------------------
-# Input encoding — mirrors openspliceai's create_datapoints for positional parity
+# Model loading — cached per (weights_dir, device), not per class
 # ----------------------------------------------------------------------------
 
-_IN_MAP = np.asarray(
-    [[0, 0, 0, 0],
-     [1, 0, 0, 0],
-     [0, 1, 0, 0],
-     [0, 0, 1, 0],
-     [0, 0, 0, 1]],
-    dtype=np.float32,
-)
+@functools.lru_cache(maxsize=4)
+def _load_models(weights_dir: str, device: str) -> tuple:
+    """Load the 5-model ensemble once per ``(weights_dir, device)``.
 
+    Keying the cache on its inputs matters: the previous class-level cache
+    handed the *first* instance's models to every later instance, silently
+    ignoring a different ``weights_dir`` or ``device``.
+    """
+    import torch
 
-def _create_datapoints(seq: str, *, SL: int = 5000, CL_max: int = 10000) -> np.ndarray:
-    allowed = set("ACGT")
-    seq = "".join(c if c in allowed else "N" for c in seq.upper())
-    seq = "N" * (CL_max // 2) + seq + "N" * (CL_max // 2)
-    table = str.maketrans({"A": "1", "C": "2", "G": "3", "T": "4", "N": "0"})
-    seq = seq.translate(table)
-
-    arr = np.fromiter(map(int, seq), dtype=np.int8)
-    win = SL + CL_max
-    n_windows = int(np.ceil((len(arr) - CL_max) / SL))
-    windows = np.zeros((n_windows, win), dtype=np.int8)
-    for i in range(n_windows):
-        chunk = arr[i * SL: i * SL + win]
-        windows[i, : len(chunk)] = chunk
-    return _IN_MAP[windows]  # (n_windows, win, 4)
+    SpliceAI_ReLU = _build_model_class()
+    L, W, AR = _arch_10000()
+    weight_files = sorted(Path(weights_dir).glob("*.pt"))
+    if len(weight_files) != 5:
+        warnings.warn(
+            f"SpliceAI-PyTorch expected a 5-model ensemble but found "
+            f"{len(weight_files)} *.pt file(s) in {weights_dir}; results will "
+            f"differ from the canonical 5-model average.",
+            RuntimeWarning, stacklevel=3,
+        )
+    models = []
+    for f in weight_files:
+        m = SpliceAI_ReLU(L, W, AR).to(device)
+        m.load_state_dict(torch.load(f, map_location=device, weights_only=True))
+        m.eval()
+        models.append(m)
+    if not models:
+        raise RuntimeError(f"No SpliceAI-PyTorch *.pt weights found in {weights_dir}.")
+    return tuple(models)
 
 
 # ----------------------------------------------------------------------------
@@ -141,13 +148,14 @@ class SpliceAIPyTorch(SplicingPredictor):
     name = "spliceai_pytorch"
     _CONTEXT = 5000  # CL_max=10000 → 5,000 each side
 
-    _models = None
-    _device = None
-    _weights_dir: Path | None = None
-
-    def __init__(self, weights_dir: str | None = None, device: str | None = None):
+    def __init__(self, weights_dir: str | None = None, device: str | None = None,
+                 n_ensemble: int | None = None, max_tiles: int = 32):
         self._dir_override = Path(weights_dir) if weights_dir else None
         self._device_override = device
+        # n_ensemble=None → full 5-model ensemble (default, most accurate).
+        # n_ensemble=k    → use the first k models (faster/cheaper, noisier).
+        self._n_ensemble = n_ensemble
+        self._max_tiles = int(max_tiles)
 
     @property
     def context_length(self) -> int:
@@ -168,27 +176,7 @@ class SpliceAIPyTorch(SplicingPredictor):
         d = _resolve("spliceai_pytorch")
         return Path(d) if d is not None else None
 
-    def _pick_device(self):
-        import sys
-
-        import torch
-        if self._device_override:
-            return torch.device(self._device_override)
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if sys.platform == "darwin" and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            try:
-                torch.tensor([1.0], device="mps")
-                return torch.device("mps")
-            except Exception:
-                pass
-        return torch.device("cpu")
-
     def _ensure_loaded(self):
-        if SpliceAIPyTorch._models is not None:
-            return SpliceAIPyTorch._models, SpliceAIPyTorch._device
-
-        import torch
         weights_dir = self._resolve_weights_dir()
         if weights_dir is None and self._dir_override is None:
             from ..weights import ensure_dir
@@ -199,30 +187,9 @@ class SpliceAIPyTorch(SplicingPredictor):
                 "from the Hub. Check network / HF access, or run "
                 "`oncosplice-download-weights spliceai_pytorch`."
             )
-
-        SpliceAI_ReLU = _build_model_class()
-        L, W, AR = _arch_10000()
-        device = self._pick_device()
-
-        weight_files = sorted(Path(weights_dir).glob("*.pt"))
-        if len(weight_files) != 5:
-            import warnings
-            warnings.warn(
-                f"SpliceAI-PyTorch expected a 5-model ensemble but found "
-                f"{len(weight_files)} *.pt file(s) in {weights_dir}; results will "
-                f"differ from the canonical 5-model average.",
-                RuntimeWarning, stacklevel=2,
-            )
-        models = []
-        for f in weight_files:
-            m = SpliceAI_ReLU(L, W, AR).to(device)
-            m.load_state_dict(torch.load(f, map_location=device))
-            m.eval()
-            models.append(m)
-        SpliceAIPyTorch._models = models
-        SpliceAIPyTorch._device = device
-        SpliceAIPyTorch._weights_dir = Path(weights_dir)
-        return models, device
+        device = pick_device(self._device_override)
+        models = _load_models(str(weights_dir), str(device))
+        return models[:self._n_ensemble], device
 
     # ------------------------------------------------------------------
     def predict_one(self, sequence: str) -> SplicingPrediction:
@@ -231,20 +198,8 @@ class SpliceAIPyTorch(SplicingPredictor):
     def predict_batch(self, sequences: Sequence[str]) -> List[SplicingPrediction]:
         if not sequences:
             return []
-        import torch
         models, device = self._ensure_loaded()
-        cl = self._CONTEXT
-
-        results: List[SplicingPrediction] = []
-        for seq in sequences:
-            X = _create_datapoints(seq)                           # (nw, win, 4)
-            X = torch.from_numpy(np.transpose(X, (0, 2, 1))).to(device)  # (nw, 4, win)
-
-            with torch.no_grad():
-                preds = torch.stack([m(X).detach().cpu() for m in models], dim=0)
-                y = preds.mean(dim=0)                              # (nw, 3, SL)
-            y = y.permute(0, 2, 1).contiguous().view(-1, y.shape[1]).numpy()  # (nw*SL, 3)
-            y = y[:len(seq), :]                                    # crop to bio length
-            y_bio = y[cl:-cl, :]                                   # strip context
-            results.append(SplicingPrediction(acceptor=y_bio[:, 1], donor=y_bio[:, 2]))
-        return results
+        forward = torch_ensemble_forward(models, device)
+        ys = predict_tiled(sequences, forward, cl=self._CONTEXT, max_tiles=self._max_tiles)
+        # channels: 0 = no site, 1 = acceptor, 2 = donor
+        return [SplicingPrediction(acceptor=y[:, 1], donor=y[:, 2]) for y in ys]

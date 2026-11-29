@@ -3,7 +3,8 @@ oncosplice — sequence-level splicing-epistasis pipeline.
 
 Top-level layout:
 
-- :class:`OncospliceEngine` — orchestrator. Requires ``geney`` + ``seqmat``.
+- :class:`OncospliceEngine` — orchestrator. Requires ``seqmat`` (with its genome
+  data configured); ``geney`` is only needed for the protein-library path.
 - :mod:`oncosplice.engines` — standalone splice-site predictor adapters
   (``OpenSpliceAI``, ``SpliceAIPyTorch``, ``Pangolin``, ``Spliceformer``,
   ``EnsemblePredictor``). Importable without ``geney``. ``SpliceAIKeras`` is
@@ -29,6 +30,8 @@ Predictor-only use (no geney / seqmat needed):
 """
 from __future__ import annotations
 
+from .engine import GenomeUnavailableError, RefMismatchError, canonical_construct_id
+
 # Engines + weights are dependency-light and safe to import eagerly.
 from .engines import (
     EnsemblePredictor,
@@ -53,7 +56,12 @@ from .results import (
 from .scoring.fingerprint import splicing_outcome_fingerprint, splicing_outcome_hash
 from .variants import Variant, VariantPair
 
-__version__ = "3.2.0"  # 3-bucket classifier: synergistic / rescue / compounding (+ non-epistatic fallback)
+try:
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as _version
+    __version__ = _version("oncosplice")
+except PackageNotFoundError:  # running from a source tree without an install
+    __version__ = "0+unknown"
 
 __all__ = [
     "OncospliceEngine",      # lazy attribute below
@@ -61,6 +69,7 @@ __all__ = [
     "SiteEpistasis", "MissplicingProfile", "ProteinLibrary",
     "splicing_outcome_fingerprint", "splicing_outcome_hash",
     "Variant", "VariantPair",
+    "RefMismatchError", "GenomeUnavailableError", "canonical_construct_id",
     "SplicingPredictor", "SplicingPrediction",
     "OpenSpliceAI", "SpliceAIKeras", "SpliceAIPyTorch", "Pangolin", "Spliceformer",
     "EnsemblePredictor",

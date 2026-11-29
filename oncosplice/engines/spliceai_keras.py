@@ -53,8 +53,8 @@ class SpliceAIKeras(SplicingPredictor):
                 return SpliceAIKeras._models
         # 2) upstream pip package (spliceai)
         try:
-            from pkg_resources import resource_filename
-            paths = [resource_filename("spliceai", f"models/spliceai{i}.h5") for i in range(1, 6)]
+            from importlib.resources import files
+            paths = [str(files("spliceai") / "models" / f"spliceai{i}.h5") for i in range(1, 6)]
             SpliceAIKeras._models = [load_model(p) for p in paths]
             return SpliceAIKeras._models
         except Exception as e:

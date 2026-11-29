@@ -1,5 +1,73 @@
 # Changelog
 
+## 3.3.0 — unreleased
+
+This release fixes several silent-failure bugs. **Numbers change for some
+inputs; re-run cohorts produced with 3.2.x** (see "What changes in your
+results" below).
+
+### Fixed (correctness — important)
+- **REF-mismatch variants were silently dropped.** `_apply_mut_safely` passed a
+  keyword `seqmat` doesn't accept, so a variant whose REF didn't match the
+  genome was skipped and the construct scored as wild type. Now raises
+  `RefMismatchError` by default (`on_ref_mismatch="warn"|"ignore"` to relax);
+  in `scan`/`classify_dataframe` it becomes the row's `error`. Variants
+  outside the prediction window also raise instead of vanishing.
+- **Missing genome scored as all-N.** A FASTA failure produced an all-N
+  sequence that scored as "no splicing anywhere". Now raises
+  `GenomeUnavailableError` when more than half the window is N.
+- **Pangolin donor/acceptor were really P(splice)/usage.** Channels
+  `[1,4,7,10]` / `[2,5,8,11]` are the splice-probability and usage heads, not
+  acceptor/donor. The adapter now takes the max over tissues of P(splice)
+  from the splice-head checkpoints and assigns donor vs acceptor by motif
+  (GT/GC vs AG). `metric="usage"` and `site_types="both"` are available.
+- **`classify_dataframe`** crashed on duplicate IDs, returned NaN for IDs
+  whose case or order differed from the canonical form, dropped finished rows
+  on resume, and mis-assigned rows with a non-default index. Results are now
+  matched by canonical ID and assigned by position; unparseable IDs get an
+  `error`.
+- **Protein scores ignored the coding change.** `SpliceSimulator` was never
+  given the mutations, so isoforms carried the reference coding sequence.
+  Now passed through (with a warning on older `geney` that lacks the kwarg).
+- `analyze_pair` `score_residual` is now exactly `event − (s1 + s2)`.
+
+### Performance
+- Prediction windows are local to each variant instead of spanning the whole
+  gene (3.2.2 regression, 10–100× wasted compute on long genes).
+- Exact sharing for translation-equivariant engines: one reference
+  prediction per gene, single-variant predictions reused across pairs, and
+  far-apart pairs skip the joint prediction (`interaction_possible=False`).
+- Shared batched tiler for all engines, vectorised one-hot encoding,
+  input-keyed model caches (no more global singletons ignoring `device`),
+  vectorised `classify_pair` / `classify_missplicing`.
+
+### Added
+- `expected_logit`, `residual_logit` per site and `max_abs_residual_logit`
+  per construct: the additive null on the log-odds scale, which can't saturate.
+- `rescue_drop` threshold for the rescue rule (default `HIGH_BAND`, as before).
+- `canonical_construct_id`, `RefMismatchError`, `GenomeUnavailableError`
+  exported; `construct_id` column in `classify_dataframe` output.
+- Weight downloads: `ONCOSPLICE_HF_REVISION` / manifest `revision` pinning,
+  completeness check on cached weights; `oncosplice-download-weights <model>`
+  short form.
+- CI on Python 3.10–3.13 with ruff, coverage and a strict docs build; the
+  release workflow runs the tests and checks the tag matches the version.
+
+### Changed
+- **The `"spliceai"` / `"sai"` alias now means `spliceai_pytorch`** (Illumina
+  SpliceAI weights). It used to resolve to OpenSpliceAI. The default engine
+  is still `openspliceai`.
+- Legacy classifier keywords (`total_effect_threshold`, ...) warn with
+  `DeprecationWarning`; unknown keywords raise `TypeError`.
+- Removed the unused `_classify_site` / `_classify_site_multi` helpers.
+
+### What changes in your results
+- Any construct with a REF mismatch: previously scored as wild type, now an error row.
+- Anything run with `pangolin`: donor/acceptor tracks and therefore classes change.
+- `classify_dataframe` rows that were NaN, duplicated or dropped on resume now have values.
+- Protein-level (Oncosplice) scores now include the coding change.
+- SpliceAI-family results for valid inputs are otherwise unchanged (tiling is exact).
+
 ## 3.2.2 — 2026-06-07
 
 ### Fixed (correctness — important)
